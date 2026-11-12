@@ -1,0 +1,17 @@
+build-su2/
+.local/
+spike/run*/
+__pycache__/
+su2preconfig.timestamp
+spike/e2e/
+spike/*.log
+spike/*.su2
+spike/periodic/
+spike/swirl/run/
+spike/swirl/example_inlet.dat
+spike/swirl/*.csv
+spike/swirl/*.log
+spike/swirl/mesh.su2
+spike/swirl/solution_flow.csv
+*.egg-info/
+spike/swirl/run.cfg

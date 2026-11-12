@@ -1,0 +1,29 @@
+[project]
+name = "ember-cfd-su2"
+version = "0.0.1"
+description = "SU2 plugin for EMBER CFD"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.12"
+dependencies = [
+    # Exact pin, as ember-cfd-ts pins it: until 1.0.0 a minor release may
+    # break the public API.
+    "ember-cfd==0.4.8",
+    "numpy~=2.5.0",
+]
+
+[tool.setuptools.packages.find]
+# PEP 420 namespace: ship only ember/plugins/su2, letting `ember` and
+# `ember.plugins` resolve as namespaces shared with the core ember install.
+where = ["src"]
+namespaces = true
+
+[dependency-groups]
+dev = ["pytest>=8.4.1"]
+
+[tool.pytest.ini_options]
+filterwarnings = ["error"]
+
+[build-system]
+requires = ["setuptools>=77,<90", "wheel>=0.40"]
+build-backend = "setuptools.build_meta"
