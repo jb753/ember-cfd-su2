@@ -1,11 +1,11 @@
 """Move a flow solution between an ember grid and SU2's restart files.
 
-``read_solution`` reads SU2's ``restart_flow.csv`` into the grid;
-``write_restart`` writes the grid's state as the file SU2 starts from.
-
-SU2 writes one row per mesh point, in the order the mesh writer put them:
-``PointID, x, y, z, Density, Momentum_x, Momentum_y, Momentum_z, Energy`` and,
-for a turbulent run, ``Nu_Tilde``. The values are dimensional.
+There is one restart file per zone, ``<stem>_<z>.csv``, one row per mesh point
+in the order the mesh writer put them: ``PointID, x, y, z, Density,
+Momentum_x, Momentum_y, Momentum_z, Energy``, then ``Nu_Tilde`` for a
+turbulent run and ``Grid_Velocity_*`` for a rotating zone. The values are
+dimensional, the velocity is absolute, and coordinates and vectors are in SU2's
+frame (see :func:`ember.plugins.su2._mesh.to_su2`).
 
 ember's ``Grid.set_conserved_cart_unstr`` and ``set_primitive_cart_unstr`` are
 not used. The first assumes the energy is on the grid's own thermodynamic
@@ -24,8 +24,15 @@ import numpy as np
 from ember import util
 from ember.grid import DivergenceError
 
+from ember.plugins.su2._mesh import from_su2, su2_coords, to_su2, zone_blocks
+
 # Spalart-Allmaras constant in fv1 = chi^3 / (chi^3 + cv1^3).
 _CV1 = 7.1
+
+
+def zone_path(workdir, stem, iz):
+    """The file SU2 reads or writes for zone ``iz``: ``<stem>_<iz>.csv``."""
+    return workdir / f"{stem}_{iz}.csv"
 
 
 def _read_restart(path):
@@ -36,25 +43,35 @@ def _read_restart(path):
     return {n: data[:, i] for i, n in enumerate(names)}
 
 
-def read_solution(grid, path):
-    """Read the SU2 restart file at ``path`` into ``grid``, in place.
+def _gamma(block):
+    return float(np.mean(block.cp) / np.mean(block.cv))
+
+
+def read_solution(grid, workdir, stem):
+    """Read SU2's restart files ``<stem>_<z>.csv`` into ``grid``, in place.
+
+    Every zone is read and checked before any block is changed, so a failure
+    leaves the grid as it was.
 
     Raises
     ------
     DivergenceError
-        If the solution is not finite, or has non-positive density or
-        pressure.
+        If a solution is not finite, or has non-positive density or pressure.
     ValueError
-        If the file's points are not the block's nodes, in the order the mesh
+        If a file's points are not its block's nodes, in the order the mesh
         was written.
     """
-    if len(grid) != 1:
-        raise NotImplementedError("one block only")
-    cols = _read_restart(path)
-    block = grid[0]
-    shape = tuple(block.shape)
+    blocks = zone_blocks(grid)
+    fields = [_read_zone(b, zone_path(workdir, stem, iz)) for iz, b in enumerate(blocks)]
+    for block, f in zip(blocks, fields):
+        _set_zone(block, *f)
+    return grid
 
-    xyz = np.column_stack([cols["x"], cols["y"], cols["z"]])
+
+def _read_zone(block, path):
+    cols = _read_restart(path)
+
+    xyz = np.column_stack(from_su2(cols["x"], cols["y"], cols["z"]))
     block_xyz = np.column_stack(
         [np.asarray(a, dtype=float).ravel() for a in (block.x, block.y, block.z)]
     )
@@ -62,19 +79,19 @@ def read_solution(grid, path):
         raise ValueError(
             f"{path} has {len(xyz)} points but the block has {len(block_xyz)} nodes"
         )
-    # float32 coordinates were written to ~9 digits, so compare to a small
-    # fraction of the block size rather than exactly.
+    # Compare to a small fraction of the block size rather than exactly: the
+    # block's coordinates are float32.
     tol = 1e-5 * float(np.ptp(block_xyz, axis=0).max())
     if np.abs(xyz - block_xyz).max() > tol:
         raise ValueError(f"The points in {path} are not the block's nodes in order")
 
-    gamma = float(np.mean(block.cp) / np.mean(block.cv))
     rho = cols["Density"]
-    mom = np.column_stack([cols["Momentum_x"], cols["Momentum_y"], cols["Momentum_z"]])
+    mom = np.column_stack(
+        from_su2(cols["Momentum_x"], cols["Momentum_y"], cols["Momentum_z"])
+    )
     E = cols["Energy"]
-
     V = mom / rho[:, None]
-    P = (gamma - 1.0) * (E - 0.5 * rho * np.sum(V * V, axis=1))
+    P = (_gamma(block) - 1.0) * (E - 0.5 * rho * np.sum(V * V, axis=1))
 
     if not (np.isfinite(rho).all() and np.isfinite(P).all() and np.isfinite(V).all()):
         raise DivergenceError(f"SU2 solution in {path} is not finite")
@@ -86,6 +103,11 @@ def read_solution(grid, path):
     # Velocity into the block's polar frame (x, r, theta), at the block's own
     # nodes: the identity alignment.
     _, Vxrt = util.cart_to_pol(block_xyz, V, (0, 1, 2), (1, 1, 1))
+    return rho, P, Vxrt, cols.get("Nu_Tilde")
+
+
+def _set_zone(block, rho, P, Vxrt, nu_tilde):
+    shape = tuple(block.shape)
 
     def field(a):
         return np.asarray(a).reshape(shape).astype(np.float32)
@@ -94,10 +116,8 @@ def read_solution(grid, path):
     block.set_Vx(field(Vxrt[:, 0]))
     block.set_Vr(field(Vxrt[:, 1]))
     block.set_Vt(field(Vxrt[:, 2]))
-
-    if "Nu_Tilde" in cols:
-        _set_mu_turb(block, rho, cols["Nu_Tilde"], shape)
-    return grid
+    if nu_tilde is not None:
+        _set_mu_turb(block, rho, nu_tilde, shape)
 
 
 def _set_mu_turb(block, rho, nu_tilde, shape):
@@ -129,14 +149,15 @@ def _nu_tilde_from_mu_turb(rho, mu_turb, mu):
     return chi * mu / rho
 
 
-def write_restart(grid, path, viscous=False, mu_turb_ratio=10.0):
-    """Write the grid's flow state as an SU2 restart file at ``path``.
+def write_restart(grid, workdir, stem, viscous=False, mu_turb_ratio=10.0):
+    """Write the grid's flow state as SU2 restart files ``<stem>_<z>.csv``.
 
-    The points are the block's nodes in the order the mesh was written, which
+    The points are each block's nodes in the order the mesh was written, which
     is what SU2 matches the file to. The state is dimensional, with the energy
-    of the perfect gas the config declares. For a viscous run ``Nu_Tilde`` is
-    taken from the block's turbulent viscosity, or, if the block has none,
-    from ``mu_turb / mu = mu_turb_ratio``, the freestream ratio in the config.
+    of the perfect gas the config declares, and the velocity absolute. For a
+    viscous run ``Nu_Tilde`` is taken from the block's turbulent viscosity,
+    or, if the block has none, from ``mu_turb / mu = mu_turb_ratio``, the
+    freestream ratio in the config.
 
     Raises
     ------
@@ -144,28 +165,29 @@ def write_restart(grid, path, viscous=False, mu_turb_ratio=10.0):
         If the grid's state is not finite or not physical, so that SU2 would
         be handed a field it cannot start from.
     """
-    if len(grid) != 1:
-        raise NotImplementedError("one block only")
-    block = grid[0]
+    blocks = zone_blocks(grid)
+    for iz, block in enumerate(blocks):
+        _write_zone(block, zone_path(workdir, stem, iz), viscous, mu_turb_ratio)
 
+
+def _write_zone(block, path, viscous, mu_turb_ratio):
     def flat(a):
         return np.asarray(a, dtype=float).ravel()
 
-    x, y, z = flat(block.x), flat(block.y), flat(block.z)
+    X, Y, Z = su2_coords(block)
     rho, P = flat(block.rho), flat(block.P)
-    V = np.column_stack([flat(block.Vx), flat(block.Vy), flat(block.Vz)])
+    V = np.column_stack(to_su2(flat(block.Vx), flat(block.Vy), flat(block.Vz)))
 
     if not (np.isfinite(rho).all() and np.isfinite(P).all() and np.isfinite(V).all()):
         raise ValueError("The grid's flow state is not finite")
     if (rho <= 0.0).any() or (P <= 0.0).any():
         raise ValueError("The grid's flow state has non-positive density or pressure")
 
-    gamma = float(np.mean(block.cp) / np.mean(block.cv))
-    E = P / (gamma - 1.0) + 0.5 * rho * np.sum(V * V, axis=1)
+    E = P / (_gamma(block) - 1.0) + 0.5 * rho * np.sum(V * V, axis=1)
 
     names = ["PointID", "x", "y", "z", "Density",
              "Momentum_x", "Momentum_y", "Momentum_z", "Energy"]  # fmt: skip
-    cols = [np.arange(x.size), x, y, z, rho,
+    cols = [np.arange(X.size), X, Y, Z, rho,
             rho * V[:, 0], rho * V[:, 1], rho * V[:, 2], E]  # fmt: skip
 
     if viscous:

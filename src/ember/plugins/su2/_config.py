@@ -1,47 +1,149 @@
-"""Write the SU2 configuration file for a grid and a solver.
+"""Write the SU2 configuration files for a grid and a solver.
+
+Every run uses SU2's multizone turbomachinery path, one zone per row of the
+grid (see :mod:`ember.plugins.su2._mesh`), even a single row. The master file
+holds the markers and numerics; each zone file holds only that zone's frame
+motion. Giles boundary conditions are used at the inlet, the outlet and both
+sides of each mixing plane.
 
 Everything that follows from the grid (boundary conditions, fluid, initial
-state) is taken from it here, not from the solver, so one ``SU2Solver`` can be
-used for many grids. Cases the writer cannot yet express are refused.
+state, rotation) is taken from it here, not from the solver, so one
+``SU2Solver`` can be used for many grids. Cases the writer cannot express are
+refused rather than approximated:
+
+* the outlet static pressure must be uniform along the span. It is imposed at
+  each spanwise section, as ember imposes a scalar outlet pressure at each
+  span station.
+
+A uniform inlet is a Giles boundary. The Giles inlet takes one stagnation
+state and one flow direction for the whole boundary, so an inlet that varies
+along the span is instead an ordinary ``MARKER_INLET`` reading a profile file
+(see ``_inlet``), which is not non-reflecting.
+
+An outlet with ember's radial equilibrium adjustment
+(:meth:`~ember.patch.OutletPatch.set_adjustment`) is a Giles
+``RADIAL_EQUILIBRIUM`` boundary. ember anchors the prescribed pressure at the
+hub; SU2 anchors it at its middle spanwise section, ``nspan // 2``, and
+integrates ``dp/dr = rho Vt^2 / r`` outwards and inwards from there each
+iteration. The hub value is turned into a mid-span one with ember's own
+:func:`~ember.outlet.calc_radial_equilibrium` on the grid's flow as SU2 starts
+from it, so the hub pressure holds exactly only while the swirl does not
+change during the run. ember's relaxation factor ``rf`` has no counterpart:
+SU2 applies the profile unrelaxed.
+
+The flow direction is given in SU2's turbomachinery frame (axial, tangential,
+radial). With the mesh written as described in ``_mesh``, SU2's tangential
+direction is ember's ``+theta``, so ember's yaw angle ``Alpha`` passes through
+with its sign. SU2 reads the first two components as a direction,
+``alpha = atan(F1 / F0)``, and the third directly as the pitch angle in
+radians.
 """
 
 import numpy as np
 
-from ember.plugins.su2._mesh import marker_faces
+from ember.outlet import calc_radial_equilibrium
+from ember.plugins.su2._inlet import INLET_NAME, inlet_is_profiled
+from ember.plugins.su2._mesh import marker_faces, turbo_markers, zone_blocks
 
 MESH_NAME = "mesh.su2"
-CFG_NAME = "run.cfg"
-RESTART_NAME = "restart_flow.csv"  # SU2 writes the solution here
-START_NAME = "solution_flow.csv"  # and starts from this, written from the grid
-from ember.plugins.su2._inlet import INLET_NAME  # noqa: E402
-HISTORY_NAME = "history"  # SU2 appends .csv
+CFG_NAME = "run.cfg"  # SU2 names the multizone history after it: run.csv
+HISTORY_NAME = "history"  # each zone's history, history_<z>.csv
+RESTART_NAME = "restart_flow"  # SU2 writes restart_flow_<z>.csv
+START_NAME = "solution_flow"  # and starts from solution_flow_<z>.csv
+
+
+def zone_cfg_name(iz):
+    return f"zone_{iz}.cfg"
 
 
 def _mean(a):
     return float(np.mean(a))
 
 
-def config_text(grid, solver, mesh_name=MESH_NAME):
-    """Return the text of the SU2 config for ``grid`` run with ``solver``."""
-    if len(grid) != 1:
-        raise NotImplementedError("one block only")
-    block = grid[0]
+def _uniform(a, what, rtol=1e-6):
+    """The single value of a patch quantity that must not vary; refuse if it does."""
+    a = np.asarray(a, dtype=float)
+    v = float(np.mean(a))
+    if np.ptp(a) > rtol * max(abs(v), 1.0):
+        raise NotImplementedError(
+            f"The {what} varies along the span ({a.min():.6g} to {a.max():.6g}); "
+            "SU2's Giles boundary takes a single value"
+        )
+    return v
+
+
+def _giles(name, kind, v1=0.0, v2=0.0, d=(0.0, 0.0, 0.0), relax=(1.0, 0.0)):
+    """One MARKER_GILES entry: values, flow direction, relaxation factors.
+
+    The two relaxation factors are for the boundary's pitchwise average and
+    its Fourier modes; the latter is unused with SPATIAL_FOURIER off.
+    """
+    vals = [v1, v2, *d, *relax]
+    return ", ".join([name, kind] + [repr(float(v)) for v in vals])
+
+
+def _outlet_giles(outlet):
+    """The outlet's MARKER_GILES entry: static pressure, or radial equilibrium."""
+    if not outlet._adjustment.get("radial_equilibrium", False):
+        return _giles("outlet", "STATIC_PRESSURE", _uniform(outlet.P, "outlet static pressure"))
+    # outlet.P already carries ember's own profile; the hub value is the
+    # level, which set_P had to be given as a scalar.
+    P = float(np.mean(outlet.P_throttle))
+    # SU2 anchors at section nspan // 2; its sections are ember's span stations.
+    offset = calc_radial_equilibrium(outlet) * outlet.block.fluid.P_ref
+    return _giles("outlet", "RADIAL_EQUILIBRIUM", P + float(offset[len(offset) // 2]))
+
+
+def config_texts(grid, solver, mesh_name=MESH_NAME):
+    """Return the text of the master config and of each zone's config."""
+    blocks = zone_blocks(grid)
+    nz = len(blocks)
+    turbo = turbo_markers(grid)
+    markers = [marker_faces(b, iz) for iz, b in enumerate(blocks)]
     inlet = grid.patches.inlet[0]
     outlet = grid.patches.outlet[0]
 
-    if _mean(np.abs(block.Omega)) != 0.0:
-        raise NotImplementedError("rotating blocks are not supported yet")
+    b0 = blocks[0]
+    gamma = _mean(b0.cp) / _mean(b0.cv)
+    Rgas = _mean(b0.Rgas)
 
-    gamma = _mean(block.cp) / _mean(block.cv)
-    Rgas = _mean(block.Rgas)
+    profiled = inlet_is_profiled(grid)
     Po, To = _mean(inlet.Po), _mean(inlet.To)
-    P_out = _mean(outlet.P)
+    alpha, beta = np.radians(_mean(inlet.Alpha)), np.radians(_mean(inlet.Beta))
 
     # The initial field, and the non-dimensionalisation reference.
-    P0, T0, Ma0 = _mean(block.P), _mean(block.T), _mean(block.Ma)
+    P0, T0, Ma0 = _mean(b0.P), _mean(b0.T), _mean(b0.Ma)
 
-    markers = marker_faces(block)
+    walls = [n for m in markers for n in m if n.startswith("wall_")]
     viscous = not solver.inviscid
+
+    # Pair z of MARKER_PERIODIC must belong to zone z: SU2 finds a zone's
+    # spanwise sections from the periodic pair numbered after it.
+    periodic = []
+    for iz, b in enumerate(blocks):
+        # The k faces are one pitch apart in theta, k0 to k1 raising it. In
+        # SU2's frame theta is the angle about +Z, so the rotation taking the
+        # first marker to the second is +pitch about Z, in DEGREES.
+        pitch_deg = 360.0 / _mean(b.Nb)
+        periodic.append(
+            f"periodic_k0_{iz}, periodic_k1_{iz}, 0.0, 0.0, 0.0, "
+            f"0.0, 0.0, {pitch_deg!r}, 0.0, 0.0, 0.0"
+        )
+
+    giles = []
+    if not profiled:
+        giles.append(
+            _giles(
+                "inlet", "TOTAL_CONDITIONS_PT", Po, To, (np.cos(alpha), np.sin(alpha), beta)
+            )
+        )
+    mixing = []
+    for iz in range(nz - 1):
+        up, dn = turbo[iz][1], turbo[iz + 1][0]
+        mixing += [up, dn]
+        giles += [_giles(up, "MIXING_OUT"), _giles(dn, "MIXING_IN")]
+    giles.append(_outlet_giles(outlet))
+
     lines = [
         "% Written by ember-cfd-su2",
         f"SOLVER= {'RANS' if viscous else 'EULER'}",
@@ -50,29 +152,31 @@ def config_text(grid, solver, mesh_name=MESH_NAME):
         lines.append("KIND_TURB_MODEL= SA")
     lines += [
         "MATH_PROBLEM= DIRECT",
-        # Always start from the grid's own state, written as a restart file.
+        "MULTIZONE= YES",
+        f"CONFIG_LIST= ({', '.join(zone_cfg_name(iz) for iz in range(nz))})",
+        # Always start from the grid's own state, written as restart files.
         "RESTART_SOL= YES",
         "READ_BINARY_RESTART= NO",
         "",
-        f"MACH_NUMBER= {Ma0}",
+        f"MACH_NUMBER= {Ma0!r}",
         "AOA= 0.0",
         "SIDESLIP_ANGLE= 0.0",
         "INIT_OPTION= TD_CONDITIONS",
         "FREESTREAM_OPTION= TEMPERATURE_FS",
-        f"FREESTREAM_PRESSURE= {P0}",
-        f"FREESTREAM_TEMPERATURE= {T0}",
+        f"FREESTREAM_PRESSURE= {P0!r}",
+        f"FREESTREAM_TEMPERATURE= {T0!r}",
         "REF_DIMENSIONALIZATION= DIMENSIONAL",
         "",
         "FLUID_MODEL= IDEAL_GAS",
-        f"GAMMA_VALUE= {gamma}",
-        f"GAS_CONSTANT= {Rgas}",
+        f"GAMMA_VALUE= {gamma!r}",
+        f"GAS_CONSTANT= {Rgas!r}",
     ]
     if viscous:
         lines += [
             "VISCOSITY_MODEL= CONSTANT_VISCOSITY",
-            f"MU_CONSTANT= {_mean(block.mu)}",
+            f"MU_CONSTANT= {_mean(b0.mu)!r}",
             "CONDUCTIVITY_MODEL= CONSTANT_PRANDTL",
-            f"PRANDTL_LAM= {_mean(block.Pr)}",
+            f"PRANDTL_LAM= {_mean(b0.Pr)!r}",
             "PRANDTL_TURB= 0.9",
             "FREESTREAM_TURBULENCEINTENSITY= 0.05",
             "FREESTREAM_TURB2LAMVISCRATIO= 10.0",
@@ -83,39 +187,55 @@ def config_text(grid, solver, mesh_name=MESH_NAME):
         "MESH_FORMAT= SU2",
         "",
     ]
-    if "wall" in markers:
+    if walls:
         if viscous:
-            lines.append("MARKER_HEATFLUX= ( wall, 0.0 )")
+            lines.append(
+                f"MARKER_HEATFLUX= ({', '.join(f'{w}, 0.0' for w in walls)})"
+            )
             if solver.wall_function:
-                lines.append("MARKER_WALL_FUNCTIONS= ( wall, STANDARD_WALL_FUNCTION )")
+                lines.append(
+                    "MARKER_WALL_FUNCTIONS= ("
+                    + ", ".join(f"{w}, STANDARD_WALL_FUNCTION" for w in walls)
+                    + ")"
+                )
         else:
-            lines.append("MARKER_EULER= ( wall )")
-    if "periodic_k0" in markers:
-        # The k faces are one pitch apart in theta. SU2 wants the rotation
-        # about the x axis from the first marker to the second, in DEGREES
-        # (radians diverge, by experiment). With ember's theta = atan2(-z, y) a
-        # right-handed rotation by phi about +x takes theta to theta - phi, and
-        # k0 to k1 raises theta by one pitch, so phi is minus the pitch.
-        pitch_deg = 360.0 / _mean(block.Nb)
-        lines.append(
-            "MARKER_PERIODIC= ( periodic_k0, periodic_k1, 0.0, 0.0, 0.0, "
-            f"{-pitch_deg}, 0.0, 0.0, 0.0, 0.0, 0.0 )"
-        )
+            lines.append(f"MARKER_EULER= ({', '.join(walls)})")
+    if profiled:
+        # The values here are SU2's defaults for nodes the file does not
+        # cover; it covers all of them.
+        lines += [
+            f"MARKER_INLET= (inlet, {To!r}, {Po!r}, 0.0, 0.0, 1.0)",
+            "INLET_TYPE= TOTAL_CONDITIONS",
+            "SPECIFIED_INLET_PROFILE= YES",
+            f"INLET_FILENAME= {INLET_NAME}",
+        ]
     lines += [
-        "INLET_TYPE= TOTAL_CONDITIONS",
-        # The values here are placeholders: the profile file sets the state and
-        # the direction at every inlet node (see _inlet.py).
-        f"MARKER_INLET= ( inlet, {To}, {Po}, 1.0, 0.0, 0.0 )",
-        "SPECIFIED_INLET_PROFILE= YES",
-        f"INLET_FILENAME= {INLET_NAME}",
-        f"MARKER_OUTLET= ( outlet, {P_out} )",
-        # Per-boundary mass flow and stagnation state, read by the parser.
-        "MARKER_ANALYZE= ( inlet, outlet )",
+        f"MARKER_PERIODIC= ({', '.join(periodic)})",
+        f"MARKER_TURBOMACHINERY= ({', '.join(m for pair in turbo for m in pair)})",
+    ]
+    if mixing:
+        lines += [
+            f"MARKER_ZONE_INTERFACE= ({', '.join(mixing)})",
+            f"MARKER_MIXINGPLANE_INTERFACE= ({', '.join(mixing)})",
+            "MIXINGPLANE_INTERFACE_KIND= LINEAR_INTERPOLATION",
+        ]
+        if viscous:
+            lines.append("TURBULENT_MIXINGPLANE= YES")
+    lines += [
+        f"MARKER_GILES= ({', '.join(giles)})",
+        "SPATIAL_FOURIER= NO",
+        f"TURBOMACHINERY_KIND= {' '.join(['AXIAL'] * nz)}",
+        # Only labels the performance output; no effect on the solution.
+        f"TURBO_PERF_KIND= ({', '.join(['TURBINE'] * nz)})",
+        "AVERAGE_PROCESS_KIND= MIXEDOUT",
+        "PERFORMANCE_AVERAGE_PROCESS_KIND= MIXEDOUT",
+        "MIXEDOUT_COEFF= (1.0, 1.0E-05, 15)",
+        "AVERAGE_MACH_LIMIT= 0.03",
         "",
         "NUM_METHOD_GRAD= GREEN_GAUSS",
-        f"CFL_NUMBER= {solver.cfl}",
+        f"CFL_NUMBER= {solver.cfl!r}",
         "CFL_ADAPT= NO",
-        f"ITER= {solver.n_step}",
+        f"OUTER_ITER= {solver.n_step}",
         "LINEAR_SOLVER= FGMRES",
         "LINEAR_SOLVER_PREC= ILU",
         "LINEAR_SOLVER_ERROR= 1E-6",
@@ -133,20 +253,44 @@ def config_text(grid, solver, mesh_name=MESH_NAME):
         ]
     lines += [
         "",
-        "SCREEN_OUTPUT= INNER_ITER RMS_DENSITY RMS_ENERGY",
-        "HISTORY_OUTPUT= ITER RMS_RES SURFACE_MASSFLOW SURFACE_TOTAL_PRESSURE SURFACE_TOTAL_TEMPERATURE",
+        "SCREEN_OUTPUT= (OUTER_ITER, "
+        + ", ".join(f"RMS_DENSITY[{iz}], RMS_ENERGY[{iz}]" for iz in range(nz))
+        + ")",
+        # Residuals go to each zone's history_<z>.csv; the mixed-out state
+        # at every zone's inflow and outflow goes to run.csv, as the group
+        # TURBO_PERF[<last zone>]. SU2 renames a bare TURBO_PERF to that for
+        # more than one zone but not for one, where it then matches nothing.
+        f"HISTORY_OUTPUT= (ITER, RMS_RES, TURBO_PERF[{nz - 1}])",
+        "WRT_ZONE_HIST= YES",
         "OUTPUT_FILES= RESTART_ASCII",
         f"OUTPUT_WRT_FREQ= {max(solver.n_step, 1)}",
         f"CONV_FILENAME= {HISTORY_NAME}",
-        "SOLUTION_FILENAME= solution_flow",
-        "RESTART_FILENAME= restart_flow",
+        f"SOLUTION_FILENAME= {START_NAME}",
+        f"RESTART_FILENAME= {RESTART_NAME}",
         "",
     ]
-    return "\n".join(lines)
+
+    zones = []
+    for b in blocks:
+        Omega = _mean(b.Omega)
+        if Omega == 0.0:
+            zones.append("GRID_MOVEMENT= NONE\n")
+        else:
+            # Rotation about SU2's +Z, ember's +theta direction: ember's Omega
+            # passes through with its sign (checked against SU2's grid velocity).
+            zones.append(
+                "GRID_MOVEMENT= ROTATING_FRAME\n"
+                "MOTION_ORIGIN= 0.0 0.0 0.0\n"
+                f"ROTATION_RATE= 0.0 0.0 {Omega!r}\n"
+            )
+    return "\n".join(lines), zones
 
 
 def write_config(grid, solver, workdir, mesh_name=MESH_NAME):
-    """Write the config into ``workdir``; return its path."""
+    """Write the master and zone configs into ``workdir``; return the master's path."""
+    master, zones = config_texts(grid, solver, mesh_name)
+    for iz, text in enumerate(zones):
+        (workdir / zone_cfg_name(iz)).write_text(text)
     path = workdir / CFG_NAME
-    path.write_text(config_text(grid, solver, mesh_name))
+    path.write_text(master)
     return path

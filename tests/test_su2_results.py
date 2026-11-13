@@ -1,167 +1,158 @@
 import numpy as np
 import pytest
 
-from ember.cases import build_duct_grid
 from ember.grid import DivergenceError
-from ember.plugins.su2 import read_solution, write_su2_mesh
+from ember.plugins.su2 import read_solution
+from ember.plugins.su2._mesh import to_su2
+from ember.plugins.su2._results import write_restart
+
+_COLS = ["PointID", "x", "y", "z", "Density", "Momentum_x", "Momentum_y",
+         "Momentum_z", "Energy"]  # fmt: skip
 
 
-@pytest.fixture
-def grid():
-    return build_duct_grid(ncell=2000, cluster=False, nj=7, nk=5)
+def _write_zone(path, block, rho, P, V, extra=None):
+    """A restart file in SU2's axes for one block, V given in ember's (x, y, z)."""
+    gamma = float(np.mean(block.cp) / np.mean(block.cv))
+    n = np.asarray(block.x).size
+    rho, P = np.broadcast_to(rho, n), np.broadcast_to(P, n)
+    V = np.broadcast_to(V, (n, 3))
+    E = P / (gamma - 1) + 0.5 * rho * (V**2).sum(axis=1)
+    X, Y, Z = to_su2(*(np.asarray(a, dtype=float).ravel() for a in (block.x, block.y, block.z)))
+    MX, MY, MZ = to_su2(*(rho * V[:, k] for k in range(3)))
+    cols, rows = list(_COLS), [np.arange(n), X, Y, Z, rho, MX, MY, MZ, E]
+    for name, v in (extra or {}).items():
+        cols.append(name)
+        rows.append(np.broadcast_to(v, n))
+    np.savetxt(path, np.column_stack(rows), delimiter=",",
+               header=",".join(f'"{c}"' for c in cols), comments="")  # fmt: skip
 
 
-def _write_restart(path, grid, rho=1.1, Vx=100.0, P=94000.0, nu_tilde=None):
-    b = grid[0]
-    gamma = float(np.mean(b.cp) / np.mean(b.cv))
-    E = P / (gamma - 1) + 0.5 * rho * Vx**2
-    x, y, z = (np.asarray(a).ravel() for a in (b.x, b.y, b.z))
-    cols = ["PointID", "x", "y", "z", "Density", "Momentum_x", "Momentum_y",
-            "Momentum_z", "Energy"]  # fmt: skip
-    rows = [np.arange(len(x)), x, y, z, np.full(len(x), rho),
-            np.full(len(x), rho * Vx), np.zeros(len(x)), np.zeros(len(x)),
-            np.full(len(x), E)]  # fmt: skip
-    if nu_tilde is not None:
-        cols.append("Nu_Tilde")
-        rows.append(np.full(len(x), nu_tilde))
-    header = ",".join(f'"{c}"' for c in cols)
-    np.savetxt(path, np.column_stack(rows), delimiter=",", header=header, comments="")
+def _uniform(tmp_path, grid, P=94000.0, **kw):
+    for iz, b in enumerate(grid):
+        _write_zone(tmp_path / f"r_{iz}.csv", b, 1.1, P, (100.0, 0.0, 0.0), **kw)
 
 
-def test_uniform_field_reads_back(tmp_path, grid):
-    _write_restart(tmp_path / "r.csv", grid)
-    read_solution(grid, tmp_path / "r.csv")
-    b = grid[0]
-    assert np.allclose(b.Vx, 100.0, rtol=1e-4)
-    assert np.allclose(b.P, 94000.0, rtol=1e-4)
-    assert np.allclose(b.rho, 1.1, rtol=1e-4)
-    assert np.allclose(b.Vt, 0.0, atol=1e-3)
+def _random(rng, block):
+    n = np.asarray(block.x).size
+    rho = 1.0 + 0.1 * rng.random(n)
+    P = 9e4 + 1e3 * rng.random(n)
+    V = np.column_stack(
+        [100 + 10 * rng.random(n), 30 * rng.standard_normal(n), 30 * rng.standard_normal(n)]
+    )
+    return rho, P, V
 
 
-def test_turbulent_viscosity_from_nu_tilde(tmp_path, grid):
-    # nu_tilde >> nu, so fv1 -> 1 and mu_turb -> rho * nu_tilde.
-    _write_restart(tmp_path / "r.csv", grid, nu_tilde=1e-2)
-    read_solution(grid, tmp_path / "r.csv")
-    assert np.allclose(grid[0].mu_turb, 1.1 * 1e-2, rtol=1e-3)
+def _flat(a):
+    return np.asarray(a, dtype=float).ravel()
 
 
-def test_non_finite_solution_is_divergence(tmp_path, grid):
-    _write_restart(tmp_path / "r.csv", grid, P=float("nan"))
-    with pytest.raises(DivergenceError):
-        read_solution(grid, tmp_path / "r.csv")
+def test_uniform_field_reads_back_into_every_zone(tmp_path, two_row):
+    _uniform(tmp_path, two_row)
+    read_solution(two_row, tmp_path, "r")
+    for b in two_row:
+        assert np.allclose(b.Vx, 100.0, rtol=1e-4)
+        assert np.allclose(b.P, 94000.0, rtol=1e-4)
+        assert np.allclose(b.Vt, 0.0, atol=1e-3)
 
 
-def test_negative_pressure_is_divergence(tmp_path, grid):
-    _write_restart(tmp_path / "r.csv", grid, P=-1.0)
-    with pytest.raises(DivergenceError):
-        read_solution(grid, tmp_path / "r.csv")
-
-
-def test_non_symmetric_field_lands_on_the_right_nodes(tmp_path, grid):
+def test_non_symmetric_field_lands_on_the_right_nodes(tmp_path, two_row):
     """A random field with swirl and radial velocity must come back node for
-    node. The duct sector is symmetric about z = 0, which is exactly where
-    matching nodes by coordinates goes wrong."""
-    b = grid[0]
-    n = np.asarray(b.x).size
+    node, through SU2's axes. The duct sector is symmetric about z = 0, which
+    is exactly where matching nodes by coordinates goes wrong."""
     rng = np.random.default_rng(0)
-    rho = 1.0 + 0.1 * rng.random(n)
-    P = 9e4 + 1e3 * rng.random(n)
-    V = np.column_stack(
-        [100 + 10 * rng.random(n), 30 * rng.standard_normal(n), 30 * rng.standard_normal(n)]
-    )
-    gamma = float(np.mean(b.cp) / np.mean(b.cv))
-    E = P / (gamma - 1) + 0.5 * rho * (V**2).sum(axis=1)
-    x, y, z = (np.asarray(a, dtype=float).ravel() for a in (b.x, b.y, b.z))
-    cols = ["PointID", "x", "y", "z", "Density", "Momentum_x", "Momentum_y",
-            "Momentum_z", "Energy"]  # fmt: skip
-    rows = np.column_stack(
-        [np.arange(n), x, y, z, rho, rho * V[:, 0], rho * V[:, 1], rho * V[:, 2], E]
-    )
-    np.savetxt(tmp_path / "r.csv", rows, delimiter=",",
-               header=",".join(f'"{c}"' for c in cols), comments="")  # fmt: skip
-
-    read_solution(grid, tmp_path / "r.csv")
-
-    got = lambda a: np.asarray(a, dtype=float).ravel()  # noqa: E731
-    assert np.allclose(got(b.rho), rho, rtol=1e-5)
-    assert np.allclose(got(b.P), P, rtol=1e-5)
-    assert np.allclose(got(b.Vx), V[:, 0], atol=1e-3)
-    assert np.allclose(got(b.Vy), V[:, 1], atol=1e-3)
-    assert np.allclose(got(b.Vz), V[:, 2], atol=1e-3)
+    fields = []
+    for iz, b in enumerate(two_row):
+        f = _random(rng, b)
+        fields.append(f)
+        _write_zone(tmp_path / f"r_{iz}.csv", b, *f)
+    read_solution(two_row, tmp_path, "r")
+    for b, (rho, P, V) in zip(two_row, fields):
+        assert np.allclose(_flat(b.rho), rho, rtol=1e-5)
+        assert np.allclose(_flat(b.P), P, rtol=1e-5)
+        for k, comp in enumerate(("Vx", "Vy", "Vz")):
+            assert np.allclose(_flat(getattr(b, comp)), V[:, k], atol=1e-3), comp
 
 
-def test_points_not_in_block_order_are_refused(tmp_path, grid):
-    _write_restart(tmp_path / "r.csv", grid)
-    d = np.loadtxt(tmp_path / "r.csv", delimiter=",", skiprows=1)
-    d = d[::-1]  # same points, wrong order
-    np.savetxt(tmp_path / "r.csv", d, delimiter=",",
-               header='"PointID","x","y","z","Density","Momentum_x","Momentum_y",'
-               '"Momentum_z","Energy"', comments="")  # fmt: skip
+def test_rotating_zone_grid_velocity_columns_are_ignored(tmp_path, two_row):
+    _uniform(tmp_path, two_row, extra={"Grid_Velocity_x": 5.0})
+    read_solution(two_row, tmp_path, "r")
+    assert np.allclose(two_row[1].Vx, 100.0, rtol=1e-4)
+
+
+def test_turbulent_viscosity_from_nu_tilde(tmp_path, one_row):
+    # nu_tilde >> nu, so fv1 -> 1 and mu_turb -> rho * nu_tilde.
+    _uniform(tmp_path, one_row, extra={"Nu_Tilde": 1e-2})
+    read_solution(one_row, tmp_path, "r")
+    assert np.allclose(one_row[0].mu_turb, 1.1 * 1e-2, rtol=1e-3)
+
+
+@pytest.mark.parametrize("P", [float("nan"), -1.0])
+def test_bad_state_is_divergence(tmp_path, one_row, P):
+    _uniform(tmp_path, one_row, P=P)
+    with pytest.raises(DivergenceError):
+        read_solution(one_row, tmp_path, "r")
+
+
+def test_failure_in_one_zone_leaves_every_block_alone(tmp_path, two_row):
+    _write_zone(tmp_path / "r_0.csv", two_row[0], 1.1, 94000.0, (100.0, 0.0, 0.0))
+    _write_zone(tmp_path / "r_1.csv", two_row[1], 1.1, float("nan"), (100.0, 0.0, 0.0))
+    before = np.array(two_row[0].P)
+    with pytest.raises(DivergenceError):
+        read_solution(two_row, tmp_path, "r")
+    assert np.array_equal(two_row[0].P, before)
+
+
+def test_points_not_in_block_order_are_refused(tmp_path, one_row):
+    _uniform(tmp_path, one_row)
+    d = np.loadtxt(tmp_path / "r_0.csv", delimiter=",", skiprows=1)[::-1]
+    np.savetxt(tmp_path / "r_0.csv", d, delimiter=",",
+               header=",".join(f'"{c}"' for c in _COLS), comments="")  # fmt: skip
     with pytest.raises(ValueError, match="not the block's nodes in order"):
-        read_solution(grid, tmp_path / "r.csv")
+        read_solution(one_row, tmp_path, "r")
 
 
-def _random_state(grid, tmp_path, seed=0):
-    """Put a non-symmetric field with swirl on the grid, via a restart file."""
-    b = grid[0]
-    n = np.asarray(b.x).size
+def _set_random(tmp_path, grid, seed=0):
     rng = np.random.default_rng(seed)
-    rho = 1.0 + 0.1 * rng.random(n)
-    P = 9e4 + 1e3 * rng.random(n)
-    V = np.column_stack(
-        [100 + 10 * rng.random(n), 30 * rng.standard_normal(n), 30 * rng.standard_normal(n)]
-    )
-    gamma = float(np.mean(b.cp) / np.mean(b.cv))
-    E = P / (gamma - 1) + 0.5 * rho * (V**2).sum(axis=1)
-    x, y, z = (np.asarray(a, dtype=float).ravel() for a in (b.x, b.y, b.z))
-    cols = ["PointID", "x", "y", "z", "Density", "Momentum_x", "Momentum_y",
-            "Momentum_z", "Energy"]  # fmt: skip
-    rows = np.column_stack(
-        [np.arange(n), x, y, z, rho, rho * V[:, 0], rho * V[:, 1], rho * V[:, 2], E]
-    )
-    np.savetxt(tmp_path / "in.csv", rows, delimiter=",",
-               header=",".join(f'"{c}"' for c in cols), comments="")  # fmt: skip
-    read_solution(grid, tmp_path / "in.csv")
+    for iz, b in enumerate(grid):
+        _write_zone(tmp_path / f"in_{iz}.csv", b, *_random(rng, b))
+    read_solution(grid, tmp_path, "in")
 
 
-def test_write_then_read_returns_the_same_state(tmp_path, grid):
-    from ember.plugins.su2._results import write_restart
+def test_write_then_read_returns_the_same_state(tmp_path, two_row):
+    _set_random(tmp_path, two_row)
+    keys = ("rho", "P", "Vx", "Vy", "Vz")
+    before = [{k: np.array(getattr(b, k), dtype=float) for k in keys} for b in two_row]
 
-    _random_state(grid, tmp_path)
-    b = grid[0]
-    before = {k: np.array(getattr(b, k), dtype=float) for k in ("rho", "P", "Vx", "Vy", "Vz")}
+    write_restart(two_row, tmp_path, "start")
+    for b in two_row:
+        b.set_P_rho(np.full(b.shape, 1e5, np.float32), np.full(b.shape, 1.2, np.float32))
+    read_solution(two_row, tmp_path, "start")
 
-    write_restart(grid, tmp_path / "start.csv")
-    # Scramble, then read the file back: the state must be recovered.
-    b.set_P_rho(np.full(b.shape, 1e5, np.float32), np.full(b.shape, 1.2, np.float32))
-    read_solution(grid, tmp_path / "start.csv")
-
-    for k, ref in before.items():
-        assert np.allclose(np.asarray(getattr(b, k), dtype=float), ref, rtol=1e-4, atol=1e-2), k
-
-
-def test_restart_has_su2_columns_and_block_order(tmp_path, grid):
-    from ember.plugins.su2._results import write_restart
-
-    write_restart(grid, tmp_path / "start.csv")
-    with open(tmp_path / "start.csv") as f:
-        names = [n.strip('"') for n in f.readline().strip().split(",")]
-    assert names == ["PointID", "x", "y", "z", "Density", "Momentum_x",
-                     "Momentum_y", "Momentum_z", "Energy"]  # fmt: skip
-    d = np.loadtxt(tmp_path / "start.csv", delimiter=",", skiprows=1)
-    assert (d[:, 0] == np.arange(len(d))).all()
-    assert np.allclose(d[:, 1], np.asarray(grid[0].x, dtype=float).ravel())
+    for b, ref in zip(two_row, before):
+        for k, v in ref.items():
+            got = np.asarray(getattr(b, k), dtype=float)
+            assert np.allclose(got, v, rtol=1e-4, atol=1e-2), k
 
 
-def test_viscous_restart_carries_nu_tilde_that_inverts_back(tmp_path, grid):
-    from ember.plugins.su2._results import write_restart
+def test_restart_has_su2_columns_axes_and_block_order(tmp_path, two_row):
+    write_restart(two_row, tmp_path, "start")
+    for iz, b in enumerate(two_row):
+        path = tmp_path / f"start_{iz}.csv"
+        with open(path) as f:
+            names = [n.strip('"') for n in f.readline().strip().split(",")]
+        assert names == _COLS
+        d = np.loadtxt(path, delimiter=",", skiprows=1)
+        assert (d[:, 0] == np.arange(len(d))).all()
+        # SU2's Z is ember's x, the machine axis.
+        assert np.allclose(d[:, 3], _flat(b.x))
+        assert np.allclose(d[:, 7] / d[:, 4], _flat(b.Vx))
 
-    _random_state(grid, tmp_path)
-    b = grid[0]
+
+def test_viscous_restart_carries_nu_tilde_that_inverts_back(tmp_path, one_row):
+    _set_random(tmp_path, one_row)
+    b = one_row[0]
     mu_t = np.linspace(1e-6, 5e-3, np.asarray(b.x).size).reshape(b.shape).astype(np.float32)
     b.set_mu_turb(mu_t)
-    write_restart(grid, tmp_path / "start.csv", viscous=True)
-    # Reading it back goes nu_tilde -> mu_turb with the forward relation.
-    read_solution(grid, tmp_path / "start.csv")
+    write_restart(one_row, tmp_path, "start", viscous=True)
+    read_solution(one_row, tmp_path, "start")
     assert np.allclose(np.asarray(b.mu_turb, dtype=float), mu_t, rtol=1e-3, atol=1e-8)
-

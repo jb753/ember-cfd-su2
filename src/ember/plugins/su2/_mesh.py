@@ -1,29 +1,70 @@
-"""Write an ember grid as an SU2 ``.su2`` mesh.
+"""Write an ember grid as a multizone SU2 ``.su2`` mesh for a turbomachinery run.
 
-Each structured block becomes hexahedra; the block faces become marker quads.
-Inlet and outlet patches become the markers ``inlet`` and ``outlet``, and a
-periodic patch the marker ``periodic_<face>`` (``periodic_k0`` and so on); every
-face without a patch is a wall and goes in the marker ``wall``.
+Each row of :attr:`ember.grid.Grid.rows` becomes one SU2 zone, written in
+order from inlet to outlet as an ``IZONE=`` section of a single file. A row
+must be a single structured block for now. The block's cells become hexahedra
+and its faces marker quads:
 
-Node numbering is C order over ``(i, j, k)`` and is the order of the points in
-the file, so SU2's solution file (which carries the point index) maps back onto
-the block with no further bookkeeping.
+* the inlet patch is ``inlet`` and the outlet patch ``outlet``;
+* a mixing patch on the ``i0`` face is ``mix_in_<z>``, on the ``i1`` face
+  ``mix_out_<z>``, for zone ``z``;
+* the periodic pair on the ``k`` faces is ``periodic_k0_<z>`` and
+  ``periodic_k1_<z>``;
+* every face left over is a wall, ``wall_<z>``.
 
-Limits, each raised as an error rather than written wrongly:
+Every row needs the periodic pair: SU2 finds the spanwise sections of its
+turbomachinery boundaries from the nodes they share with the zone's periodic
+markers.
 
-* one block only (no block-to-block merging yet);
-* no non-matching, mixing or other patches; periodic patches only as a pair on
-  the two ``k`` faces.
+SU2's turbomachinery code takes the machine axis as ``z``. ember's is ``x``,
+with ``theta = atan2(-z, y)``. The mesh is therefore written in SU2
+coordinates ``(X, Y, Z) = (y, -z, x)`` (see :func:`to_su2`). SU2's angle
+``atan2(Y, X)`` is then ember's ``theta``, so a tangential velocity, a flow
+angle and a rotation rate about the axis carry the same sign in both. The map
+is a reflection; the hexahedra are flipped to positive volume as usual.
+
+Node numbering within a zone is C order over ``(i, j, k)`` and is the order of
+the points in the file, so a zone's solution file maps back onto its block
+with no further bookkeeping.
 """
 
 import numpy as np
 
-from ember.grid import InletPatch, OutletPatch, PeriodicPatch
+from ember.grid import InletPatch, MixingPatch, OutletPatch, PeriodicPatch
 
 # SU2 element type codes (VTK numbering).
 _QUAD, _HEXA = 9, 12
 
-_MARKER_BY_PATCH = {InletPatch: "inlet", OutletPatch: "outlet"}
+
+def to_su2(x, y, z):
+    """ember Cartesian components to SU2's ``(X, Y, Z) = (y, -z, x)``.
+
+    Applies to coordinates and to the components of any vector.
+    """
+    return y, -z, x
+
+
+def from_su2(X, Y, Z):
+    """SU2 Cartesian components back to ember's ``(x, y, z)``."""
+    return Z, X, -Y
+
+
+def zone_blocks(grid):
+    """The block of each zone, one per row of ``grid.rows``, inlet first.
+
+    Raises
+    ------
+    NotImplementedError
+        For a row of more than one block.
+    """
+    rows = grid.rows
+    for iz, row in enumerate(rows):
+        if len(row) != 1:
+            raise NotImplementedError(
+                f"Row {iz} has {len(row)} blocks; only one block per row can "
+                "be written to SU2 yet"
+            )
+    return [row[0] for row in rows]
 
 
 def _face_of(patch, shape):
@@ -43,6 +84,81 @@ def _face_of(patch, shape):
     return face
 
 
+def marker_faces(block, iz):
+    """Zone ``iz``'s boundary markers as ``{marker name: face}``, wall last.
+
+    The wall maps to the list of faces left over.
+
+    Raises
+    ------
+    ValueError
+        For a patch that cannot be written, or a zone without the periodic
+        pair on its ``k`` faces.
+    """
+    shape = tuple(block.shape)
+    faces = {"i0", "i1", "j0", "j1", "k0", "k1"}
+    markers = {}
+    for patch in block.patches:
+        face = _face_of(patch, shape)
+        if face not in faces:
+            raise ValueError(f"Two patches cover face {face} of zone {iz}")
+        # Mixing is tested first: it subclasses the inflow and outflow types.
+        if isinstance(patch, MixingPatch):
+            if face not in ("i0", "i1"):
+                raise ValueError(f"A mixing patch must be on an i face, not {face}")
+            name = f"mix_in_{iz}" if face == "i0" else f"mix_out_{iz}"
+        elif isinstance(patch, InletPatch):
+            name = "inlet"
+        elif isinstance(patch, OutletPatch):
+            name = "outlet"
+        elif isinstance(patch, PeriodicPatch):
+            name = f"periodic_{face}_{iz}"
+        else:
+            raise ValueError(
+                f"{type(patch).__name__} cannot be written to SU2; only inlet, "
+                "outlet, mixing and periodic patches are supported"
+            )
+        faces.discard(face)
+        markers[name] = face
+    periodic = sorted(n for n in markers if n.startswith("periodic_"))
+    if periodic != [f"periodic_k0_{iz}", f"periodic_k1_{iz}"]:
+        raise ValueError(
+            f"Zone {iz} needs a periodic pair on its k faces, got {periodic}; "
+            "SU2 finds the spanwise sections from the periodic markers"
+        )
+    if faces:
+        markers[f"wall_{iz}"] = sorted(faces)
+    return markers
+
+
+def turbo_markers(grid):
+    """The inflow and outflow marker of each zone, as ``[(inflow, outflow)]``.
+
+    The first zone's inflow is the inlet and the last zone's outflow is the
+    outlet; between zones, each pair of facing mixing patches joins them.
+
+    Raises
+    ------
+    ValueError
+        If the zones are not joined in a chain from inlet to outlet.
+    """
+    blocks = zone_blocks(grid)
+    nz = len(blocks)
+    out = []
+    for iz, block in enumerate(blocks):
+        names = marker_faces(block, iz)
+        inflow = "inlet" if iz == 0 else f"mix_in_{iz}"
+        outflow = "outlet" if iz == nz - 1 else f"mix_out_{iz}"
+        for name in (inflow, outflow):
+            if name not in names:
+                raise ValueError(
+                    f"Zone {iz} of {nz} has no marker {name}: the rows must "
+                    "run from an inlet through mixing planes to an outlet"
+                )
+        out.append((inflow, outflow))
+    return out
+
+
 def _quads(idx, face):
     """Boundary quads of one block face as an ``(n, 4)`` array of node indices."""
     q = {
@@ -59,8 +175,8 @@ def _quads(idx, face):
 def _hexahedra(idx, x, y, z):
     """Hexahedra in VTK order, flipped if ``(i, j, k)`` is left-handed.
 
-    ember's ``(i, j, k)`` need not be right-handed in Cartesian space, and SU2
-    wants positive volumes, so the sign is taken from the first cell.
+    ember's ``(i, j, k)`` need not be right-handed in the written coordinates,
+    and SU2 wants positive volumes, so the sign is taken from the first cell.
     """
     c = [
         idx[:-1, :-1, :-1],
@@ -85,87 +201,65 @@ def _hexahedra(idx, x, y, z):
     return hexes
 
 
-def marker_faces(block):
-    """The block's boundary markers as ``{marker name: face}``, walls last.
+def su2_coords(block):
+    """The block's node coordinates in SU2's frame, each flattened in C order."""
+    x, y, z = (np.asarray(a, dtype=float).ravel() for a in (block.x, block.y, block.z))
+    return to_su2(x, y, z)
 
-    Raises ``ValueError`` for a patch that cannot be written, as
-    :func:`write_su2_mesh` does.
-    """
+
+def _write_zone(f, block, iz, nz):
     shape = tuple(block.shape)
-    faces = {"i0", "i1", "j0", "j1", "k0", "k1"}
-    markers = {}
-    for patch in block.patches:
-        face = _face_of(patch, shape)
-        if face not in faces:
-            raise ValueError(f"Two patches cover face {face}")
-        if isinstance(patch, PeriodicPatch):
-            name = f"periodic_{face}"
-        elif type(patch) in _MARKER_BY_PATCH:
-            name = _MARKER_BY_PATCH[type(patch)]
-        else:
-            raise ValueError(
-                f"{type(patch).__name__} cannot be written to SU2; only inlet, "
-                "outlet and periodic patches are supported"
-            )
-        faces.discard(face)
-        markers[name] = face
-    periodic = sorted(n for n in markers if n.startswith("periodic_"))
-    if periodic not in ([], ["periodic_k0", "periodic_k1"]):
-        raise ValueError(
-            f"Periodic patches must be a pair on the k faces, got {periodic}"
-        )
-    if faces:
-        markers["wall"] = sorted(faces)
-    return markers
+    n = int(np.prod(shape))
+    X, Y, Z = (a.reshape(shape) for a in su2_coords(block))
+    idx = np.arange(n).reshape(shape)
+
+    hexes = _hexahedra(idx, X, Y, Z)
+    if nz > 1:
+        f.write(f"IZONE= {iz + 1}\n")
+    f.write("NDIME= 3\n")
+    f.write(f"NELEM= {len(hexes)}\n")
+    np.savetxt(
+        f,
+        np.column_stack([np.full(len(hexes), _HEXA), hexes, np.arange(len(hexes))]),
+        fmt="%d",
+    )
+    f.write(f"NPOIN= {n}\n")
+    # Full precision: SU2 pairs periodic nodes to an absolute 1e-6.
+    np.savetxt(
+        f,
+        np.column_stack([X.ravel(), Y.ravel(), Z.ravel(), np.arange(n)]),
+        fmt="%.15e %.15e %.15e %d",
+    )
+    markers = marker_faces(block, iz)
+    f.write(f"NMARK= {len(markers)}\n")
+    for tag, face in markers.items():
+        faces = face if isinstance(face, list) else [face]
+        q = np.concatenate([_quads(idx, fc) for fc in faces])
+        f.write(f"MARKER_TAG= {tag}\n")
+        f.write(f"MARKER_ELEMS= {len(q)}\n")
+        np.savetxt(f, np.column_stack([np.full(len(q), _QUAD), q]), fmt="%d")
+    return list(markers)
 
 
 def write_su2_mesh(grid, path):
-    """Write ``grid`` to ``path`` as an SU2 mesh; return the marker names.
+    """Write ``grid`` to ``path`` as a multizone SU2 mesh.
+
+    Returns the marker names of each zone, as a list of lists.
 
     Raises
     ------
     NotImplementedError
-        For a grid of more than one block.
+        For a row of more than one block.
     ValueError
-        For a patch that cannot be written: anything but an inlet, an outlet
-        or a pair of periodic patches covering whole block faces.
+        For a patch that cannot be written, a zone without its periodic pair,
+        or rows not joined from inlet to outlet.
     """
-    if len(grid) != 1:
-        raise NotImplementedError("write_su2_mesh handles a single block only")
-    block = grid[0]
-    shape = tuple(block.shape)
-    ni, nj, nk = shape
-    x, y, z = (np.asarray(a, dtype=float) for a in (block.x, block.y, block.z))
-
-    idx = np.arange(ni * nj * nk).reshape(shape)
-
-    markers = {}
-    for name, face in marker_faces(block).items():
-        if isinstance(face, list):  # the wall: every face left over
-            markers[name] = np.concatenate([_quads(idx, f) for f in face])
-        else:
-            markers[name] = _quads(idx, face)
-
-    hexes = _hexahedra(idx, x, y, z)
-    n_cell = len(hexes)
-
+    blocks = zone_blocks(grid)
+    turbo_markers(grid)  # check the chain before writing anything
+    nz = len(blocks)
     with open(path, "w") as f:
-        f.write("NDIME= 3\n")
-        f.write(f"NELEM= {n_cell}\n")
-        np.savetxt(
-            f,
-            np.column_stack([np.full(n_cell, _HEXA), hexes, np.arange(n_cell)]),
-            fmt="%d",
-        )
-        f.write(f"NPOIN= {ni * nj * nk}\n")
-        np.savetxt(
-            f,
-            np.column_stack([x.ravel(), y.ravel(), z.ravel(), np.arange(idx.size)]),
-            fmt="%.9e %.9e %.9e %d",
-        )
-        f.write(f"NMARK= {len(markers)}\n")
-        for tag, q in markers.items():
-            f.write(f"MARKER_TAG= {tag}\n")
-            f.write(f"MARKER_ELEMS= {len(q)}\n")
-            np.savetxt(f, np.column_stack([np.full(len(q), _QUAD), q]), fmt="%d")
-    return list(markers)
+        # SU2's reader stops at the first IZONE= of a one-zone mesh, so a
+        # single zone is written as a plain mesh.
+        if nz > 1:
+            f.write(f"NZONE= {nz}\n")
+        return [_write_zone(f, block, iz, nz) for iz, block in enumerate(blocks)]

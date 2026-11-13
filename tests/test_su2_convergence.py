@@ -1,65 +1,84 @@
 import numpy as np
 import pytest
 
-from ember.cases import build_duct_grid
 from ember.plugins.su2 import parse_su2_history
+from ember.plugins.su2._convergence import pooled_residuals
 
-# SU2 pads and quotes its column names; the values are right-aligned.
-_COLS = [
-    "Time_Iter", "Outer_Iter", "Inner_Iter",
-    "rms[Rho]", "rms[RhoU]", "rms[RhoV]", "rms[RhoW]", "rms[RhoE]",
-    "Avg_Massflow", "Avg_TotalTemp", "Avg_TotalPress",
-    "Avg_Massflow(inlet)", "Avg_Massflow(outlet)",
-    "Avg_TotalTemp(inlet)", "Avg_TotalTemp(outlet)",
-    "Avg_TotalPress(inlet)", "Avg_TotalPress(outlet)",
-]  # fmt: skip
+_RMS = ["rms[Rho]", "rms[RhoU]", "rms[RhoV]", "rms[RhoW]", "rms[RhoE]"]
 
 
-def _write_history(path, n, drop=None):
-    cols = [c for c in _COLS if c != drop]
+def _write_zone_history(path, n, rms):
+    """SU2 pads and quotes its column names; the values are right-aligned."""
+    cols = ["Time_Iter", "Outer_Iter", "Inner_Iter"] + _RMS
     lines = [",".join(f'"{c:>12}"' for c in cols)]
     for i in range(n):
-        vals = {
-            "Time_Iter": 0, "Outer_Iter": 0, "Inner_Iter": i,
-            "rms[Rho]": -6.0 - 0.1 * i, "rms[RhoU]": -5.0, "rms[RhoV]": -5.5,
-            "rms[RhoW]": -5.5, "rms[RhoE]": -3.0 - 0.05 * i,
-            "Avg_Massflow": 0.0, "Avg_TotalTemp": 600.0, "Avg_TotalPress": 2e5,
-            "Avg_Massflow(inlet)": 1.16, "Avg_Massflow(outlet)": -1.16,
-            "Avg_TotalTemp(inlet)": 300.0, "Avg_TotalTemp(outlet)": 300.0,
-            "Avg_TotalPress(inlet)": 1e5, "Avg_TotalPress(outlet)": 9.9e4,
-        }  # fmt: skip
-        lines.append(",".join(f"{vals[c]:>14.8g}" for c in cols))
+        vals = [0, i, 0] + [r - 0.1 * i for r in rms]
+        lines.append(",".join(f"{v:>14.8g}" for v in vals))
     path.write_text("\n".join(lines) + "\n")
 
 
-@pytest.fixture
-def grid():
-    return build_duct_grid(ncell=2000, cluster=False, nj=7, nk=5)
+def _write_turbo_history(path, n, nz, drop=None):
+    """The multizone run.csv, with SU2's trailing separators."""
+    names, vals = ["Time_Iter", "Outer_Iter", "Inner_Iter"], [0, 0, 0]
+    for iz in range(nz):
+        for side in ("In", "Out"):
+            for q, v in (("MassFlow", 1.16), ("TotPressure", 1e5), ("TotTemperature", 300.0)):
+                name = f"{q}{side}_{iz + 1}[{nz - 1}]"
+                if name.split("[")[0] != drop:
+                    names.append(name)
+                    vals.append(v)
+    lines = [",".join(f'"{c}"' for c in names) + ","]
+    for i in range(n):
+        lines.append(",".join(f"{v:>14.8g}" for v in [0, i, 0] + vals[3:]) + ",")
+    path.write_text("\n".join(lines) + "\n")
 
 
-def test_history_length_and_residuals(tmp_path, grid):
-    _write_history(tmp_path / "history.csv", 5)
-    hist = parse_su2_history(tmp_path / "history.csv", grid)
+def _histories(tmp_path, grid, n=5, drop=None):
+    nz = len(grid)
+    for iz in range(nz):
+        _write_zone_history(tmp_path / f"history_{iz}.csv", n, [-6.0, -5.0, -5.5, -4.0, -3.0])
+    _write_turbo_history(tmp_path / "run.csv", n, nz, drop=drop)
+
+
+def test_history_length_and_residuals(tmp_path, one_row):
+    _histories(tmp_path, one_row)
+    hist = parse_su2_history(tmp_path, one_row)
     assert hist.i_log + 1 == 5
-    # log10 -> linear
+    # log10 -> linear; one zone pools to itself
     assert np.isclose(hist.residual[0, 0], 1e-6)
-    assert np.isclose(hist.residual[4, 4], 10 ** (-3.0 - 0.2))
+    assert np.isclose(hist.residual[4, 4], 10 ** (-3.0 - 0.4))
 
 
-def test_mass_flow_is_positive_at_both_ends(tmp_path, grid):
-    _write_history(tmp_path / "history.csv", 3)
-    hist = parse_su2_history(tmp_path / "history.csv", grid)
-    assert (hist.mdot_nd[:, 0] > 0).all()
+def test_momentum_residuals_are_put_in_embers_axis_order(tmp_path, one_row):
+    # SU2's (U, V, W) lie along ember's (y, z, x).
+    _histories(tmp_path, one_row)
+    r = np.log10(parse_su2_history(tmp_path, one_row).residual[0])
+    assert np.allclose(r[1:4], [-4.0, -5.0, -5.5])
+
+
+def test_zones_pool_as_one_rms_over_every_node():
+    z0 = {k: np.array([-2.0]) for k in _RMS}
+    z1 = {k: np.array([-4.0]) for k in _RMS}
+    got = pooled_residuals([z0, z1], [300, 100])[0, 0]
+    assert got == pytest.approx(np.sqrt((300 * 1e-4 + 100 * 1e-8) / 400))
+
+
+def test_two_rows_give_four_stations_with_annulus_mass_flow(tmp_path, two_row):
+    _histories(tmp_path, two_row)
+    hist = parse_su2_history(tmp_path, two_row)
+    assert hist.mdot_nd.shape[1] == 4
+    assert (hist.mdot_nd > 0).all()
     assert np.allclose(hist.mdot_nd[:, 0], hist.mdot_nd[:, -1])
+    assert np.isfinite(hist.ho_nd).all() and np.isfinite(hist.s_nd).all()
 
 
-def test_missing_surface_columns_are_named(tmp_path, grid):
-    _write_history(tmp_path / "history.csv", 3, drop="Avg_Massflow(inlet)")
-    with pytest.raises(ValueError, match=r"Avg_Massflow\(inlet\)"):
-        parse_su2_history(tmp_path / "history.csv", grid)
+def test_missing_turbo_columns_are_named(tmp_path, two_row):
+    _histories(tmp_path, two_row, drop="MassFlowIn_2")
+    with pytest.raises(ValueError, match="MassFlowIn_2"):
+        parse_su2_history(tmp_path, two_row)
 
 
-def test_empty_history_raises(tmp_path, grid):
-    (tmp_path / "history.csv").write_text('"Inner_Iter"\n')
+def test_empty_history_raises(tmp_path, one_row):
+    (tmp_path / "history_0.csv").write_text('"Inner_Iter"\n')
     with pytest.raises(ValueError, match="No completed iterations"):
-        parse_su2_history(tmp_path / "history.csv", grid)
+        parse_su2_history(tmp_path, one_row)

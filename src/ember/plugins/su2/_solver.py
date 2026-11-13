@@ -12,17 +12,20 @@ from ember.grid import DivergenceError
 from ember.solver import BaseSolver
 
 from ember.plugins.su2._config import (
-    HISTORY_NAME,
     MESH_NAME,
     RESTART_NAME,
     START_NAME,
     write_config,
 )
-from ember.plugins.su2._convergence import parse_su2_history
-from ember.plugins.su2._inlet import INLET_NAME, write_inlet_profile
+from ember.plugins.su2._convergence import (
+    parse_su2_history,
+    turbo_history_path,
+    zone_history_path,
+)
 from ember.plugins.su2._log import archive_log
-from ember.plugins.su2._mesh import write_su2_mesh
-from ember.plugins.su2._results import read_solution, write_restart
+from ember.plugins.su2._inlet import inlet_is_profiled, inlet_path, write_inlet_profile
+from ember.plugins.su2._mesh import write_su2_mesh, zone_blocks
+from ember.plugins.su2._results import read_solution, write_restart, zone_path
 
 logger = logging.getLogger("ember")
 
@@ -97,13 +100,19 @@ class SU2Solver(BaseSolver):
         # Keep the previous run's log, and clear its results so a failed run
         # cannot be mistaken for them.
         archive_log(workdir, LOG_NAME)
-        for name in (RESTART_NAME, f"{HISTORY_NAME}.csv"):
-            (workdir / name).unlink(missing_ok=True)
+        nz = len(zone_blocks(grid))
+        stale = [turbo_history_path(workdir)]
+        for iz in range(nz):
+            stale += [zone_path(workdir, RESTART_NAME, iz), zone_history_path(workdir, iz)]
+        stale.append(inlet_path(workdir, grid))
+        for path in stale:
+            path.unlink(missing_ok=True)
         log_path = workdir / LOG_NAME
 
         write_su2_mesh(grid, workdir / MESH_NAME)
-        write_restart(grid, workdir / START_NAME, viscous=not self.inviscid)
-        write_inlet_profile(grid, workdir / INLET_NAME, viscous=not self.inviscid)
+        write_restart(grid, workdir, START_NAME, viscous=not self.inviscid)
+        if inlet_is_profiled(grid):
+            write_inlet_profile(grid, workdir, viscous=not self.inviscid)
         cfg = write_config(grid, self, workdir)
 
         env = dict(os.environ, OMP_NUM_THREADS=str(self.n_threads))
@@ -124,8 +133,8 @@ class SU2Solver(BaseSolver):
             dist = [float(d) for d in _re_donor_distance.findall(text)]
             far = f"; the worst node is {max(dist):.3g} from its partner" if dist else ""
             raise RuntimeError(
-                "SU2 could not match the nodes of the periodic markers "
-                f"periodic_k0 and periodic_k1 (see {log_path}){far}. Its "
+                "SU2 could not match the nodes of a pair of periodic markers "
+                f"periodic_k0_<z> and periodic_k1_<z> (see {log_path}){far}. Its "
                 "tolerance is an absolute 1e-6 in mesh units, so a periodic "
                 "grid can fail it by float32 rounding at large radius, or "
                 "because the rotation angle is wrong."
@@ -141,17 +150,16 @@ class SU2Solver(BaseSolver):
             )
 
         try:
-            read_solution(grid, workdir / RESTART_NAME)
+            read_solution(grid, workdir, RESTART_NAME)
         except DivergenceError as err:
             logger.error("Solver diverged: %s", err)
             return _diverged_history(workdir, grid)
 
         try:
-            return parse_su2_history(workdir / f"{HISTORY_NAME}.csv", grid)
+            return parse_su2_history(workdir, grid)
         except Exception as e:
             raise RuntimeError(
-                f"SU2 left no readable convergence history in "
-                f"{workdir / (HISTORY_NAME + '.csv')}: {e}"
+                f"SU2 left no readable convergence history in {workdir}: {e}"
             ) from e
 
 
@@ -161,7 +169,7 @@ def _diverged_history(workdir, grid):
     The history up to the blow-up where it parses, otherwise an empty one.
     """
     try:
-        history = parse_su2_history(workdir / f"{HISTORY_NAME}.csv", grid)
+        history = parse_su2_history(workdir, grid)
     except Exception as e:
         logger.warning("No readable history from the diverged run: %s", e)
         history = ConvergenceHistory.from_grid(1, grid)

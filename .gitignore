@@ -15,3 +15,6 @@ spike/swirl/mesh.su2
 spike/swirl/solution_flow.csv
 *.egg-info/
 spike/swirl/run.cfg
+spike/mixing/run_*/
+spike/mixing/plugin_*/
+spike/mixing/features_*/
