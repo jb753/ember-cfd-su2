@@ -3,7 +3,7 @@ import pytest
 
 from ember.plugins.su2 import write_inlet_profile
 from ember.plugins.su2._inlet import inlet_is_profiled, inlet_rows
-from ember.plugins.su2._mesh import from_su2
+from ember.plugins.su2._mesh import from_su2, su2_coords
 
 
 @pytest.fixture(params=["one_row", "two_row"])
@@ -99,12 +99,16 @@ def test_stagnation_state_comes_from_the_patch(grid):
     assert np.allclose(rows[:, 4].reshape(nj, nk), Po, rtol=1e-6)
 
 
-def test_rows_are_at_the_inlet_nodes_in_su2_axes(grid):
+def test_rows_are_at_the_inlet_nodes_as_written_to_the_mesh(grid):
+    # SU2 matches the rows to the boundary's nodes by coordinates, so they
+    # must be the mesh's, including the wall nodes moved beside the periodic
+    # faces.
     rows, _ = inlet_rows(grid, viscous=False)
-    xyz, _ = _ember(rows)
     b = grid[0]
-    for col, a in enumerate((b.x, b.y, b.z)):
-        assert np.allclose(xyz[:, col], np.asarray(a, dtype=float)[0].ravel(), rtol=0, atol=1e-12)
+    mesh = np.column_stack(su2_coords(b, 0)).reshape(*b.shape, 3)[0].reshape(-1, 3)
+    assert np.allclose(rows[:, :3], mesh, rtol=0, atol=1e-12)
+    xyz, _ = _ember(rows)
+    assert np.allclose(xyz[:, 0], np.asarray(b.x, dtype=float)[0].ravel(), rtol=0, atol=1e-12)
 
 
 def test_file_is_named_for_the_zone_with_su2s_header(tmp_path, grid):

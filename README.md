@@ -10,8 +10,8 @@ between rows. Rows may rotate (`block.Omega`, a rotating frame about the axis).
 Status: spike. Limits, each refused with an error:
 
 * one block per row;
-* every row periodic on its two k faces (SU2 finds the spanwise sections from
-  the periodic markers);
+* every row periodic on one pair of opposite faces, along any index direction
+  (SU2 finds the spanwise sections from the periodic markers);
 * outlet static pressure uniform along the span, unless set by ember's radial
   equilibrium adjustment (below);
 * only inlet, outlet, mixing and periodic patches, each covering a whole face.
@@ -32,6 +32,12 @@ corrects it. ember's relaxation factor `rf` is not used.
 SU2's turbomachinery code takes the machine axis as z, so the mesh is written
 in SU2 axes (X, Y, Z) = (y, -z, x); see `_mesh.py`.
 
-Open: in a rotating zone SU2's rms energy residual levels off (about -0.7 in
-log10 on the test duct) while the density residual converges. The pooled
-energy residual ember reads therefore stays high on rotating runs.
+Periodic wall edges: SU2 builds each wall node's normal from the wall faces
+on its own side of a periodic boundary and applies the wall condition after
+combining the periodic pair. Where a hub or casing curves across the periodic
+boundary, the two copies of an edge node get normals tilted opposite ways, and
+in a rotating zone the wall's pressure work `p Vg.n` cannot balance at both:
+the energy residual levels off. The plugin therefore moves the first wall node
+off each periodic edge, in the mesh it writes only, until the two copies'
+moments of wall area about the axis agree (`_periodic.py`). The moves are of
+order `r dtheta^2 / 2`; ember's grid is not changed.

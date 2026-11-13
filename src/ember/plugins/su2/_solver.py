@@ -134,7 +134,7 @@ class SU2Solver(BaseSolver):
             far = f"; the worst node is {max(dist):.3g} from its partner" if dist else ""
             raise RuntimeError(
                 "SU2 could not match the nodes of a pair of periodic markers "
-                f"periodic_k0_<z> and periodic_k1_<z> (see {log_path}){far}. Its "
+                f"periodic_<face>_<z> (see {log_path}){far}. Its "
                 "tolerance is an absolute 1e-6 in mesh units, so a periodic "
                 "grid can fail it by float32 rounding at large radius, or "
                 "because the rotation angle is wrong."

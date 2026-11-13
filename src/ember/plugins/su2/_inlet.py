@@ -31,6 +31,7 @@ the coordinates are written at full precision from the same values the mesh has.
 import numpy as np
 
 from ember.plugins.su2._mesh import marker_faces, to_su2, zone_blocks
+from ember.plugins.su2._periodic import su2_xyz
 
 INLET_NAME = "inlet.dat"
 
@@ -79,7 +80,10 @@ def inlet_rows(grid, viscous):
         full = np.broadcast_to(np.asarray(a, dtype=float), patch.shape)
         return np.take(full, 0, axis=axis).ravel()
 
-    x, y, z = on_face(block.x), on_face(block.y), on_face(block.z)
+    # The coordinates SU2 was given: SU2 matches the rows to the boundary's
+    # nodes by them.
+    xyz = su2_xyz(block, iz).reshape(*block.shape, 3)
+    x, y, z = (on_face(xyz[..., c]) for c in range(3))
     To, Po = on_patch(patch.To), on_patch(patch.Po)
     alpha = np.radians(on_patch(patch.Alpha))
     beta = np.radians(on_patch(patch.Beta))

@@ -3,21 +3,22 @@ import pytest
 
 from ember.grid import DivergenceError
 from ember.plugins.su2 import read_solution
-from ember.plugins.su2._mesh import to_su2
+from ember.plugins.su2._mesh import su2_coords, to_su2
 from ember.plugins.su2._results import write_restart
 
 _COLS = ["PointID", "x", "y", "z", "Density", "Momentum_x", "Momentum_y",
          "Momentum_z", "Energy"]  # fmt: skip
 
 
-def _write_zone(path, block, rho, P, V, extra=None):
-    """A restart file in SU2's axes for one block, V given in ember's (x, y, z)."""
+def _write_zone(path, block, rho, P, V, extra=None, iz=0):
+    """A restart file in SU2's axes for one block, V given in ember's (x, y, z),
+    at the coordinates SU2 is given."""
     gamma = float(np.mean(block.cp) / np.mean(block.cv))
     n = np.asarray(block.x).size
     rho, P = np.broadcast_to(rho, n), np.broadcast_to(P, n)
     V = np.broadcast_to(V, (n, 3))
     E = P / (gamma - 1) + 0.5 * rho * (V**2).sum(axis=1)
-    X, Y, Z = to_su2(*(np.asarray(a, dtype=float).ravel() for a in (block.x, block.y, block.z)))
+    X, Y, Z = su2_coords(block, iz)
     MX, MY, MZ = to_su2(*(rho * V[:, k] for k in range(3)))
     cols, rows = list(_COLS), [np.arange(n), X, Y, Z, rho, MX, MY, MZ, E]
     for name, v in (extra or {}).items():
@@ -29,7 +30,7 @@ def _write_zone(path, block, rho, P, V, extra=None):
 
 def _uniform(tmp_path, grid, P=94000.0, **kw):
     for iz, b in enumerate(grid):
-        _write_zone(tmp_path / f"r_{iz}.csv", b, 1.1, P, (100.0, 0.0, 0.0), **kw)
+        _write_zone(tmp_path / f"r_{iz}.csv", b, 1.1, P, (100.0, 0.0, 0.0), iz=iz, **kw)
 
 
 def _random(rng, block):
@@ -64,7 +65,7 @@ def test_non_symmetric_field_lands_on_the_right_nodes(tmp_path, two_row):
     for iz, b in enumerate(two_row):
         f = _random(rng, b)
         fields.append(f)
-        _write_zone(tmp_path / f"r_{iz}.csv", b, *f)
+        _write_zone(tmp_path / f"r_{iz}.csv", b, *f, iz=iz)
     read_solution(two_row, tmp_path, "r")
     for b, (rho, P, V) in zip(two_row, fields):
         assert np.allclose(_flat(b.rho), rho, rtol=1e-5)
@@ -95,7 +96,7 @@ def test_bad_state_is_divergence(tmp_path, one_row, P):
 
 def test_failure_in_one_zone_leaves_every_block_alone(tmp_path, two_row):
     _write_zone(tmp_path / "r_0.csv", two_row[0], 1.1, 94000.0, (100.0, 0.0, 0.0))
-    _write_zone(tmp_path / "r_1.csv", two_row[1], 1.1, float("nan"), (100.0, 0.0, 0.0))
+    _write_zone(tmp_path / "r_1.csv", two_row[1], 1.1, float("nan"), (100.0, 0.0, 0.0), iz=1)
     before = np.array(two_row[0].P)
     with pytest.raises(DivergenceError):
         read_solution(two_row, tmp_path, "r")
@@ -114,7 +115,7 @@ def test_points_not_in_block_order_are_refused(tmp_path, one_row):
 def _set_random(tmp_path, grid, seed=0):
     rng = np.random.default_rng(seed)
     for iz, b in enumerate(grid):
-        _write_zone(tmp_path / f"in_{iz}.csv", b, *_random(rng, b))
+        _write_zone(tmp_path / f"in_{iz}.csv", b, *_random(rng, b), iz=iz)
     read_solution(grid, tmp_path, "in")
 
 
@@ -143,7 +144,9 @@ def test_restart_has_su2_columns_axes_and_block_order(tmp_path, two_row):
         assert names == _COLS
         d = np.loadtxt(path, delimiter=",", skiprows=1)
         assert (d[:, 0] == np.arange(len(d))).all()
-        # SU2's Z is ember's x, the machine axis.
+        # SU2's Z is ember's x, the machine axis, and the points are the ones
+        # in the mesh.
+        assert np.allclose(d[:, 1:4], np.column_stack(su2_coords(b, iz)), rtol=0, atol=1e-12)
         assert np.allclose(d[:, 3], _flat(b.x))
         assert np.allclose(d[:, 7] / d[:, 4], _flat(b.Vx))
 

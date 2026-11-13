@@ -62,19 +62,19 @@ def read_solution(grid, workdir, stem):
         was written.
     """
     blocks = zone_blocks(grid)
-    fields = [_read_zone(b, zone_path(workdir, stem, iz)) for iz, b in enumerate(blocks)]
+    fields = [_read_zone(b, zone_path(workdir, stem, iz), iz) for iz, b in enumerate(blocks)]
     for block, f in zip(blocks, fields):
         _set_zone(block, *f)
     return grid
 
 
-def _read_zone(block, path):
+def _read_zone(block, path, iz):
     cols = _read_restart(path)
 
     xyz = np.column_stack(from_su2(cols["x"], cols["y"], cols["z"]))
-    block_xyz = np.column_stack(
-        [np.asarray(a, dtype=float).ravel() for a in (block.x, block.y, block.z)]
-    )
+    # The coordinates SU2 was given, which differ from the block's at the wall
+    # nodes next to the periodic faces.
+    block_xyz = np.column_stack(from_su2(*su2_coords(block, iz)))
     if xyz.shape != block_xyz.shape:
         raise ValueError(
             f"{path} has {len(xyz)} points but the block has {len(block_xyz)} nodes"
@@ -101,8 +101,11 @@ def _read_zone(block, path):
         )
 
     # Velocity into the block's polar frame (x, r, theta), at the block's own
-    # nodes: the identity alignment.
-    _, Vxrt = util.cart_to_pol(block_xyz, V, (0, 1, 2), (1, 1, 1))
+    # nodes, not the slightly moved ones SU2 was given: the identity alignment.
+    own_xyz = np.column_stack(
+        [np.asarray(a, dtype=float).ravel() for a in (block.x, block.y, block.z)]
+    )
+    _, Vxrt = util.cart_to_pol(own_xyz, V, (0, 1, 2), (1, 1, 1))
     return rho, P, Vxrt, cols.get("Nu_Tilde")
 
 
@@ -167,14 +170,14 @@ def write_restart(grid, workdir, stem, viscous=False, mu_turb_ratio=10.0):
     """
     blocks = zone_blocks(grid)
     for iz, block in enumerate(blocks):
-        _write_zone(block, zone_path(workdir, stem, iz), viscous, mu_turb_ratio)
+        _write_zone(block, zone_path(workdir, stem, iz), iz, viscous, mu_turb_ratio)
 
 
-def _write_zone(block, path, viscous, mu_turb_ratio):
+def _write_zone(block, path, iz, viscous, mu_turb_ratio):
     def flat(a):
         return np.asarray(a, dtype=float).ravel()
 
-    X, Y, Z = su2_coords(block)
+    X, Y, Z = su2_coords(block, iz)
     rho, P = flat(block.rho), flat(block.P)
     V = np.column_stack(to_su2(flat(block.Vx), flat(block.Vy), flat(block.Vz)))
 

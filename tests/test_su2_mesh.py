@@ -3,7 +3,7 @@ import pytest
 
 from conftest import duct
 from ember.plugins.su2 import write_su2_mesh
-from ember.plugins.su2._mesh import from_su2, to_su2
+from ember.plugins.su2._mesh import from_su2, su2_coords, to_su2
 
 
 def _read(path):
@@ -69,12 +69,28 @@ def test_two_rows_are_two_zones_joined_by_mixing_markers(tmp_path, two_row):
 
 def test_points_are_in_block_order_in_su2_axes(tmp_path, two_row):
     write_su2_mesh(two_row, tmp_path / "d.su2")
-    for (_, pts, _), b in zip(_read(tmp_path / "d.su2"), two_row):
-        x, y, z = (np.asarray(a, dtype=float).ravel() for a in (b.x, b.y, b.z))
-        X, Y, Z = to_su2(x, y, z)
-        assert np.allclose(pts[:, 0], X) and np.allclose(pts[:, 1], Y)
-        assert np.allclose(pts[:, 2], Z)
+    for iz, ((_, pts, _), b) in enumerate(zip(_read(tmp_path / "d.su2"), two_row)):
+        X, Y, Z = su2_coords(b, iz)
+        assert np.allclose(pts[:, 0], X, rtol=0, atol=1e-12)
+        assert np.allclose(pts[:, 1], Y, rtol=0, atol=1e-12)
+        assert np.allclose(pts[:, 2], Z, rtol=0, atol=1e-12)
         assert (pts[:, 3] == np.arange(len(pts))).all()
+
+
+def test_only_wall_nodes_beside_the_periodic_faces_move(two_row):
+    for iz, b in enumerate(two_row):
+        x, y, z = (np.asarray(a, dtype=float) for a in (b.x, b.y, b.z))
+        X, Y, Z = (a.reshape(b.shape) for a in su2_coords(b, iz))
+        moved = np.abs(np.stack([X, Y, Z]) - np.stack(to_su2(x, y, z))).max(axis=0) > 0
+        # Periodic pair on k, walls on j: the nodes at k=1 and k=-2 of j=0, -1.
+        expect = np.zeros(b.shape, bool)
+        expect[:, [0, -1], 1] = True
+        expect[:, [0, -1], -2] = True
+        assert np.array_equal(moved, expect)
+        # Far below a cell.
+        r = np.hypot(y, z)
+        dr = np.max(np.abs(np.hypot(X, Y) - r))
+        assert 0 < dr < 1e-2 * float(np.ptp(r))
 
 
 def test_su2_angle_about_z_is_embers_theta(one_row):

@@ -44,6 +44,7 @@ import numpy as np
 from ember.outlet import calc_radial_equilibrium
 from ember.plugins.su2._inlet import INLET_NAME, inlet_is_profiled
 from ember.plugins.su2._mesh import marker_faces, turbo_markers, zone_blocks
+from ember.plugins.su2._periodic import periodic_pair
 
 MESH_NAME = "mesh.su2"
 CFG_NAME = "run.cfg"  # SU2 names the multizone history after it: run.csv
@@ -121,13 +122,13 @@ def config_texts(grid, solver, mesh_name=MESH_NAME):
     # spanwise sections from the periodic pair numbered after it.
     periodic = []
     for iz, b in enumerate(blocks):
-        # The k faces are one pitch apart in theta, k0 to k1 raising it. In
-        # SU2's frame theta is the angle about +Z, so the rotation taking the
-        # first marker to the second is +pitch about Z, in DEGREES.
-        pitch_deg = 360.0 / _mean(b.Nb)
+        # The second marker is the first turned about the machine axis, in
+        # ember's theta sense; in SU2's frame theta is the angle about +Z, so
+        # the turn is about +Z with the same sign, in DEGREES.
+        name0, _, name1, _, angle = periodic_pair(b, iz)
         periodic.append(
-            f"periodic_k0_{iz}, periodic_k1_{iz}, 0.0, 0.0, 0.0, "
-            f"0.0, 0.0, {pitch_deg!r}, 0.0, 0.0, 0.0"
+            f"{name0}, {name1}, 0.0, 0.0, 0.0, "
+            f"0.0, 0.0, {float(np.degrees(angle))!r}, 0.0, 0.0, 0.0"
         )
 
     giles = []

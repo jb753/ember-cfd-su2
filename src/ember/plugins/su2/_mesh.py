@@ -8,13 +8,16 @@ and its faces marker quads:
 * the inlet patch is ``inlet`` and the outlet patch ``outlet``;
 * a mixing patch on the ``i0`` face is ``mix_in_<z>``, on the ``i1`` face
   ``mix_out_<z>``, for zone ``z``;
-* the periodic pair on the ``k`` faces is ``periodic_k0_<z>`` and
+* the periodic pair, on two opposite faces along any index direction, is
+  ``periodic_<face>_<z>``, for instance ``periodic_k0_<z>`` and
   ``periodic_k1_<z>``;
 * every face left over is a wall, ``wall_<z>``.
 
 Every row needs the periodic pair: SU2 finds the spanwise sections of its
 turbomachinery boundaries from the nodes they share with the zone's periodic
-markers.
+markers. The wall nodes next to the periodic faces are moved slightly in the
+coordinates written, so that SU2's wall normals agree across the pair; see
+:mod:`ember.plugins.su2._periodic`.
 
 SU2's turbomachinery code takes the machine axis as ``z``. ember's is ``x``,
 with ``theta = atan2(-z, y)``. The mesh is therefore written in SU2
@@ -92,8 +95,8 @@ def marker_faces(block, iz):
     Raises
     ------
     ValueError
-        For a patch that cannot be written, or a zone without the periodic
-        pair on its ``k`` faces.
+        For a patch that cannot be written, or a zone without one periodic
+        pair on opposite faces.
     """
     shape = tuple(block.shape)
     faces = {"i0", "i1", "j0", "j1", "k0", "k1"}
@@ -121,10 +124,12 @@ def marker_faces(block, iz):
         faces.discard(face)
         markers[name] = face
     periodic = sorted(n for n in markers if n.startswith("periodic_"))
-    if periodic != [f"periodic_k0_{iz}", f"periodic_k1_{iz}"]:
+    pfaces = [markers[n] for n in periodic]
+    if len(periodic) != 2 or pfaces[0][0] != pfaces[1][0]:
         raise ValueError(
-            f"Zone {iz} needs a periodic pair on its k faces, got {periodic}; "
-            "SU2 finds the spanwise sections from the periodic markers"
+            f"Zone {iz} needs one periodic pair on opposite faces of its block, "
+            f"got {periodic}; SU2 finds the spanwise sections from the periodic "
+            "markers"
         )
     if faces:
         markers[f"wall_{iz}"] = sorted(faces)
@@ -201,16 +206,21 @@ def _hexahedra(idx, x, y, z):
     return hexes
 
 
-def su2_coords(block):
-    """The block's node coordinates in SU2's frame, each flattened in C order."""
-    x, y, z = (np.asarray(a, dtype=float).ravel() for a in (block.x, block.y, block.z))
-    return to_su2(x, y, z)
+def su2_coords(block, iz=0):
+    """The node coordinates SU2 is given for a zone, in SU2's frame, flattened.
+
+    The block's own, but for the wall nodes next to the periodic faces; see
+    :func:`ember.plugins.su2._periodic.su2_xyz`.
+    """
+    from ember.plugins.su2._periodic import su2_xyz
+
+    return to_su2(*su2_xyz(block, iz).T)
 
 
 def _write_zone(f, block, iz, nz):
     shape = tuple(block.shape)
     n = int(np.prod(shape))
-    X, Y, Z = (a.reshape(shape) for a in su2_coords(block))
+    X, Y, Z = (a.reshape(shape) for a in su2_coords(block, iz))
     idx = np.arange(n).reshape(shape)
 
     hexes = _hexahedra(idx, X, Y, Z)

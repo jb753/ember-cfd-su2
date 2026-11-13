@@ -18,3 +18,5 @@ spike/swirl/run.cfg
 spike/mixing/run_*/
 spike/mixing/plugin_*/
 spike/mixing/features_*/
+spike/mixing/debug_*/
+spike/mixing/resfield/
