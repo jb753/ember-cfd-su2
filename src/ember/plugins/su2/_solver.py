@@ -63,14 +63,19 @@ class SU2Solver(BaseSolver):
         Euler equations, with walls as slip walls.
     wall_function : bool
         Standard wall function on the walls of a viscous run.
+    limiter : bool
+        Venkatakrishnan slope limiter on the flow reconstruction. Off by
+        default: on smooth subsonic flow it stalls convergence and thickens
+        the boundary layers. Turn it on for flows with shocks.
     """
 
     executable: str = "SU2_CFD"
     n_threads: int = 1
-    cfl: float = 5.0
+    cfl: float = 20.0
     n_step: int = 1000
     inviscid: bool = False
     wall_function: bool = True
+    limiter: bool = False
 
     def soft(self):
         """A copy with a lower CFL, trading speed for robustness."""

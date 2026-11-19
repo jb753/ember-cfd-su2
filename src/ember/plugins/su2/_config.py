@@ -179,8 +179,6 @@ def config_texts(grid, solver, mesh_name=MESH_NAME):
             "CONDUCTIVITY_MODEL= CONSTANT_PRANDTL",
             f"PRANDTL_LAM= {_mean(b0.Pr)!r}",
             "PRANDTL_TURB= 0.9",
-            "FREESTREAM_TURBULENCEINTENSITY= 0.05",
-            "FREESTREAM_TURB2LAMVISCRATIO= 10.0",
         ]
     lines += [
         "",
@@ -233,7 +231,8 @@ def config_texts(grid, solver, mesh_name=MESH_NAME):
         "MIXEDOUT_COEFF= (1.0, 1.0E-05, 15)",
         "AVERAGE_MACH_LIMIT= 0.03",
         "",
-        "NUM_METHOD_GRAD= GREEN_GAUSS",
+        # As SU2's turbomachinery test cases; also used for the MUSCL gradients.
+        "NUM_METHOD_GRAD= WEIGHTED_LEAST_SQUARES",
         f"CFL_NUMBER= {solver.cfl!r}",
         "CFL_ADAPT= NO",
         f"OUTER_ITER= {solver.n_step}",
@@ -243,7 +242,7 @@ def config_texts(grid, solver, mesh_name=MESH_NAME):
         "LINEAR_SOLVER_ITER= 10",
         "CONV_NUM_METHOD_FLOW= ROE",
         "MUSCL_FLOW= YES",
-        "SLOPE_LIMITER_FLOW= VENKATAKRISHNAN",
+        f"SLOPE_LIMITER_FLOW= {'VENKATAKRISHNAN' if solver.limiter else 'NONE'}",
         "TIME_DISCRE_FLOW= EULER_IMPLICIT",
     ]
     if viscous:

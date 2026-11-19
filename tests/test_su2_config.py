@@ -128,6 +128,12 @@ def test_settings_reach_the_config(one_row):
     assert "CFL_NUMBER= 2.5" in master and "OUTER_ITER= 77" in master
 
 
+def test_limiter_is_off_unless_asked_for(one_row):
+    assert "SLOPE_LIMITER_FLOW= NONE" in config_texts(one_row, SU2Solver())[0]
+    on = config_texts(one_row, SU2Solver(limiter=True))[0]
+    assert "SLOPE_LIMITER_FLOW= VENKATAKRISHNAN" in on
+
+
 def test_run_starts_from_the_restart_files(one_row):
     master, _ = config_texts(one_row, SU2Solver())
     assert "RESTART_SOL= YES" in master and "READ_BINARY_RESTART= NO" in master
