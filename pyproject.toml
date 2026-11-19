@@ -7,9 +7,11 @@ license = "GPL-3.0-or-later"
 license-files = ["COPYING"]
 requires-python = ">=3.12"
 dependencies = [
-    # Exact pin, as ember-cfd-ts pins it: until 1.0.0 a minor release may
-    # break the public API.
-    "ember-cfd==0.4.8",
+    # Capped below the next minor, as ember-cfd-ts: until 1.0.0 a minor
+    # release may break the public API, but patch releases do not. A range,
+    # not a pin, so an exact pin downstream picks the version; uv.lock
+    # records the one tested against.
+    "ember-cfd~=0.4.8",
     "numpy~=2.5.0",
 ]
 
