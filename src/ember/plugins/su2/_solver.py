@@ -77,9 +77,16 @@ class SU2Solver(BaseSolver):
     wall_function: bool = True
     limiter: bool = False
 
-    def soft(self):
-        """A copy with a lower CFL, trading speed for robustness."""
-        return replace(self, cfl=min(self.cfl, 1.0))
+    def soft(self, n_step=None):
+        """A copy with a lower CFL, trading speed for robustness.
+
+        Parameters
+        ----------
+        n_step : int, optional
+            Length of the soft march. Defaults to this solver's own.
+        """
+        n_step = self.n_step if n_step is None else n_step
+        return replace(self, n_step=n_step, cfl=min(self.cfl, 1.0))
 
     def run(self, grid, workdir=None):
         """Write, run, and read SU2 for ``grid`` in ``workdir``, in place.

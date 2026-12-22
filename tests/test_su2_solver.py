@@ -70,6 +70,11 @@ def test_soft_lowers_cfl_on_a_copy():
     assert SU2Solver(cfl=0.5).soft().cfl == 0.5
 
 
+def test_soft_takes_its_own_march_length():
+    assert SU2Solver(n_step=1000).soft().n_step == 1000
+    assert SU2Solver(n_step=1000).soft(n_step=200).n_step == 200
+
+
 def test_bad_periodic_match_raises_even_though_su2_exits_zero(
     tmp_path, one_row, monkeypatch, mock_su2
 ):
