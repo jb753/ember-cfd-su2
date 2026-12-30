@@ -21,15 +21,10 @@ along the span is instead an ordinary ``MARKER_INLET`` reading a profile file
 (see ``_inlet``), which is not non-reflecting.
 
 An outlet with ember's radial equilibrium adjustment
-(:meth:`~ember.patch.OutletPatch.set_adjustment`) is a Giles
-``RADIAL_EQUILIBRIUM`` boundary. ember anchors the prescribed pressure at the
-hub; SU2 anchors it at its middle spanwise section, ``nspan // 2``, and
-integrates ``dp/dr = rho Vt^2 / r`` outwards and inwards from there each
-iteration. The hub value is turned into a mid-span one with ember's own
-:meth:`~ember.patch.OutletPatch.calc_radial_equilibrium` on the grid's flow as SU2 starts
-from it, so the hub pressure holds exactly only while the swirl does not
-change during the run. ember's relaxation factor ``rf`` has no counterpart:
-SU2 applies the profile unrelaxed.
+(:meth:`~ember.patch.OutletPatch.set_adjustment`) is refused. SU2 has a
+``RADIAL_EQUILIBRIUM`` Giles boundary, but it fixes the pressure at mid-span
+where ember fixes it at the hub, and the difference between the two depends on
+the swirl in the solution, which is not known before the run.
 
 The flow direction is given in SU2's turbomachinery frame (axial, tangential,
 radial). With the mesh written as described in ``_mesh``, SU2's tangential
@@ -83,15 +78,13 @@ def _giles(name, kind, v1=0.0, v2=0.0, d=(0.0, 0.0, 0.0), relax=(1.0, 0.0)):
 
 
 def _outlet_giles(outlet):
-    """The outlet's MARKER_GILES entry: static pressure, or radial equilibrium."""
-    if not outlet._adjustment.get("radial_equilibrium", False):
-        return _giles("outlet", "STATIC_PRESSURE", _uniform(outlet.P, "outlet static pressure"))
-    # outlet.P already carries ember's own profile; the hub value is the
-    # level, which set_P had to be given as a scalar.
-    P = float(np.mean(outlet.P_throttle))
-    # SU2 anchors at section nspan // 2; its sections are ember's span stations.
-    offset = outlet.calc_radial_equilibrium() * outlet.block.fluid.P_ref
-    return _giles("outlet", "RADIAL_EQUILIBRIUM", P + float(offset[len(offset) // 2]))
+    """The outlet's MARKER_GILES entry, a static pressure."""
+    if outlet._adjustment.get("radial_equilibrium", False):
+        raise NotImplementedError(
+            "The outlet has a radial equilibrium adjustment, which cannot be "
+            "written to SU2: ember fixes the pressure at the hub, SU2 at mid-span"
+        )
+    return _giles("outlet", "STATIC_PRESSURE", _uniform(outlet.P, "outlet static pressure"))
 
 
 def config_texts(grid, solver, mesh_name=MESH_NAME, zones=None):

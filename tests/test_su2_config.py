@@ -78,20 +78,10 @@ def test_uniform_inlet_has_no_profile(one_row):
     assert "MARKER_INLET" not in master and "SPECIFIED_INLET_PROFILE" not in master
 
 
-def test_radial_equilibrium_outlet_anchors_at_mid_span():
-    grid = two_row_duct(Alpha=20.0)
-    outlet = grid.patches.outlet[0]
-    P_hub = float(np.mean(outlet.P))
-    outlet.set_adjustment()
-    # Swirl in the outlet block's flow, so the profile is not flat.
-    b = grid[-1]
-    b.set_Vt(np.asarray(b.Vx) * np.tan(np.radians(20.0)))
-    grid.update_bconds()
-    kind, P = _giles(config_texts(grid, SU2Solver())[0])["outlet"][:2]
-    assert kind == "RADIAL_EQUILIBRIUM"
-    dp = outlet.calc_radial_equilibrium() * b.fluid.P_ref
-    assert dp[len(dp) // 2] > 0.0
-    assert P == pytest.approx(P_hub + dp[len(dp) // 2], rel=1e-6)
+def test_radial_equilibrium_outlet_is_refused(one_row):
+    one_row.patches.outlet[0].set_adjustment()
+    with pytest.raises(NotImplementedError, match="radial equilibrium"):
+        config_texts(one_row, SU2Solver())
 
 
 def test_outlet_without_adjustment_is_static_pressure(one_row):

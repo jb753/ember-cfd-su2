@@ -12,8 +12,9 @@ Status: spike. Limits, each refused with an error:
 * only inlet, outlet, mixing and periodic patches; so no tip gap under a
   stationary casing yet, which needs a rotating patch;
 * one inlet and one outlet patch, and every row periodic in the pitch;
-* outlet static pressure uniform along the span, unless set by ember's radial
-  equilibrium adjustment (below).
+* outlet static pressure uniform along the span. ember's radial equilibrium
+  adjustment is refused: ember fixes the pressure at the hub and SU2 at
+  mid-span, and the difference depends on the swirl in the solution.
 
 Blocks: a row may have any number of blocks. Those joined by ember's periodic
 patches with no angle between them are merged into one unstructured zone, so
@@ -24,14 +25,6 @@ Inlet: a uniform inlet is a Giles boundary. An inlet whose stagnation state or
 flow angles vary along the span is an ordinary SU2 `MARKER_INLET` reading a
 per-node profile file (`inlet_0.dat`), which still serves as the turbo inflow
 but is not non-reflecting.
-
-Outlet: with `outlet.set_adjustment()` the outlet is SU2's Giles
-`RADIAL_EQUILIBRIUM` boundary. SU2 anchors the pressure at its middle spanwise
-section, ember at the hub, so the plugin converts ember's hub pressure to a
-mid-span one using the swirl in the grid's flow at the start of the run. The
-hub pressure is therefore exact only once the swirl stops changing: starting
-from a flow with no swirl, the first run lands the hub low and a second run
-corrects it. ember's relaxation factor `rf` is not used.
 
 SU2's turbomachinery code takes the machine axis as z, so the mesh is written
 in SU2 axes (X, Y, Z) = (y, -z, x); see `_mesh.py`.
