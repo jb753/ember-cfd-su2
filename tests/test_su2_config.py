@@ -89,9 +89,7 @@ def test_radial_equilibrium_outlet_anchors_at_mid_span():
     grid.update_bconds()
     kind, P = _giles(config_texts(grid, SU2Solver())[0])["outlet"][:2]
     assert kind == "RADIAL_EQUILIBRIUM"
-    from ember.outlet import calc_radial_equilibrium
-
-    dp = calc_radial_equilibrium(outlet) * b.fluid.P_ref
+    dp = outlet.calc_radial_equilibrium() * b.fluid.P_ref
     assert dp[len(dp) // 2] > 0.0
     assert P == pytest.approx(P_hub + dp[len(dp) // 2], rel=1e-6)
 
@@ -103,13 +101,13 @@ def test_outlet_without_adjustment_is_static_pressure(one_row):
 def test_periodic_pairs_in_zone_order_in_degrees_about_z(two_row):
     master, _ = config_texts(two_row, SU2Solver(inviscid=True))
     pairs = re.findall(
-        r"periodic_k0_(\d), periodic_k1_\1, 0.0, 0.0, 0.0, 0.0, 0.0, (\S+), 0.0, 0.0, 0.0",
+        r"periodic_lo_(\d), periodic_hi_\1, 0.0, 0.0, 0.0, 0.0, 0.0, (\S+), 0.0, 0.0, 0.0",
         master,
     )
     assert [p[0] for p in pairs] == ["0", "1"]
     for iz, (_, ang) in enumerate(pairs):
         nb = float(np.mean(two_row[iz].Nb))
-        # k0 to k1 raises theta, which is the angle about +Z in SU2's frame.
+        # lo to hi raises theta, which is the angle about +Z in SU2's frame.
         assert float(ang.rstrip(",")) == pytest.approx(360.0 / nb, rel=1e-6)
 
 

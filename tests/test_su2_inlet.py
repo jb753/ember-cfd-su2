@@ -4,9 +4,10 @@ import pytest
 from ember.plugins.su2 import write_inlet_profile
 from ember.plugins.su2._inlet import inlet_is_profiled, inlet_rows
 from ember.plugins.su2._mesh import from_su2, su2_coords
+from ember.plugins.su2._zone import grid_zones
 
 
-@pytest.fixture(params=["one_row", "two_row"])
+@pytest.fixture(params=["one_row", "two_row", "stepped"])
 def grid(request):
     return request.getfixturevalue(request.param)
 
@@ -105,7 +106,9 @@ def test_rows_are_at_the_inlet_nodes_as_written_to_the_mesh(grid):
     # faces.
     rows, _ = inlet_rows(grid, viscous=False)
     b = grid[0]
-    mesh = np.column_stack(su2_coords(b, 0)).reshape(*b.shape, 3)[0].reshape(-1, 3)
+    pts = np.column_stack(su2_coords(grid_zones(grid)[0]))
+    # The first block's nodes come first, in its own order.
+    mesh = pts[: b.size].reshape(*b.shape, 3)[0].reshape(-1, 3)
     assert np.allclose(rows[:, :3], mesh, rtol=0, atol=1e-12)
     xyz, _ = _ember(rows)
     assert np.allclose(xyz[:, 0], np.asarray(b.x, dtype=float)[0].ravel(), rtol=0, atol=1e-12)

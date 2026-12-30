@@ -2,21 +2,17 @@ import numpy as np
 import pytest
 
 import ember.block
+import ember.grid
 import ember.patch
 from conftest import duct
-from ember.plugins.su2._periodic import (
-    _face_nodes,
-    _vertex_areas,
-    _wall_quads,
-    periodic_pair,
-    periodic_wall_fix,
-)
+from ember.plugins.su2._periodic import _vertex_areas, periodic_wall_fix
+from ember.plugins.su2._zone import grid_zones
 
 NB = 40
 
 
 def passage(pitch_axis="j", Nb=NB):
-    """A bare block: x along i, theta along ``pitch_axis``, span along the
+    """A one-block grid: x along i, theta along ``pitch_axis``, span along the
     other. The hub and casing radii vary along x, the passage is sheared in
     theta along x and leans along the span, so nothing lines up with an axis.
     """
@@ -40,60 +36,51 @@ def passage(pitch_axis="j", Nb=NB):
     b.patches.append(ember.patch.OutletPatch(i=-1))
     b.patches.append(ember.patch.PeriodicPatch(**{pitch_axis: 0}))
     b.patches.append(ember.patch.PeriodicPatch(**{pitch_axis: -1}))
-    return b
+    return ember.grid.Grid([b])
 
 
-def _moments(block, xyz):
+def _zone(grid):
+    [zone] = grid_zones(grid)
+    return zone
+
+
+def _moments(zone, xyz):
     """The two copies' moments of wall area about the axis, at each edge pair."""
-    shape = tuple(block.shape)
-    n = int(np.prod(shape))
-    idx = np.arange(n).reshape(shape)
-    _, f0, _, f1, _ = periodic_pair(block, 0)
-    walls = [f for f in ("i0", "i1", "j0", "j1", "k0", "k1") if f[0] not in ("i", f0[0])]
-    quads = _wall_quads(idx, walls)
-    A = _vertex_areas(xyz, quads, n)
-    on_wall = np.zeros(n, bool)
+    quads = zone.markers["wall_0"]
+    A = _vertex_areas(xyz, quads, zone.n_point)
+    on_wall = np.zeros(zone.n_point, bool)
     on_wall[quads.ravel()] = True
-    a, b = _face_nodes(idx, f0).ravel(), _face_nodes(idx, f1).ravel()
-    edge = on_wall[a] & on_wall[b]
+    lo, hi = zone.periodic_points.T
+    edge = on_wall[lo] & on_wall[hi]
 
     def m(P):
         return xyz[P, 1] * A[P, 2] - xyz[P, 2] * A[P, 1]
 
-    return m(a[edge]), m(b[edge])
-
-
-@pytest.mark.parametrize("pitch_axis", ["j", "k"])
-def test_pair_found_on_any_axis_with_its_turn(pitch_axis):
-    b = passage(pitch_axis)
-    name0, f0, name1, f1, angle = periodic_pair(b, 0)
-    assert (f0, f1) == (f"{pitch_axis}0", f"{pitch_axis}1")
-    assert (name0, name1) == (f"periodic_{f0}_0", f"periodic_{f1}_0")
-    assert angle == pytest.approx(2 * np.pi / NB, rel=1e-5)
+    return m(lo[edge]), m(hi[edge])
 
 
 @pytest.mark.parametrize("pitch_axis", ["j", "k"])
 def test_general_passage_moments_agree_after_the_fix(pitch_axis):
-    b = passage(pitch_axis)
-    own = np.column_stack([np.asarray(a, dtype=float).ravel() for a in (b.x, b.y, b.z)])
-    m0, m1 = _moments(b, own)
+    zone = _zone(passage(pitch_axis))
+    own = zone.xyz
+    m0, m1 = _moments(zone, own)
     scale = np.abs(m0).max()
     assert np.abs(m0 - m1).max() > 0.1 * scale
 
-    xyz, info = periodic_wall_fix(b, 0)
-    m0, m1 = _moments(b, xyz)
+    xyz, info = periodic_wall_fix(zone)
+    m0, m1 = _moments(zone, xyz)
     assert np.abs(m0 - m1).max() < 1e-9 * scale
     assert info["mismatch_after"] < 1e-10 < info["mismatch_before"]
     # Small moves, of only the wall nodes beside the periodic faces.
     assert info["max_move"] < 1e-3
     moved = np.linalg.norm(xyz - own, axis=1) > 0
-    assert moved.sum() == 4 * b.shape[0]
+    assert moved.sum() == 4 * zone.blocks[0].shape[0]
 
 
 def test_same_moves_whichever_axis_carries_the_pitch():
-    xj, _ = periodic_wall_fix(passage("j"), 0)
-    xk, _ = periodic_wall_fix(passage("k"), 0)
-    shape = passage("j").shape
+    xj, _ = periodic_wall_fix(_zone(passage("j")))
+    xk, _ = periodic_wall_fix(_zone(passage("k")))
+    shape = passage("j")[0].shape
     xk = xk.reshape(shape[0], shape[2], shape[1], 3).transpose(0, 2, 1, 3).reshape(-1, 3)
     assert np.allclose(xj, xk, rtol=0, atol=1e-12)
 
@@ -101,8 +88,9 @@ def test_same_moves_whichever_axis_carries_the_pitch():
 def test_cylindrical_hub_gets_the_tangent_line():
     """For a duct, the first wall node off the periodic edge lands on the line
     tangent to the wall at the edge, a radial shift of about r dtheta^2 / 2."""
-    b = duct()[0]
-    xyz, _ = periodic_wall_fix(b, 0)
+    grid = duct()
+    b = grid[0]
+    xyz, _ = periodic_wall_fix(_zone(grid))
     xyz = xyz.reshape(*b.shape, 3)
     own = np.stack([np.asarray(a, dtype=float) for a in (b.x, b.y, b.z)], axis=-1)
     for j in (0, -1):
@@ -117,8 +105,14 @@ def test_cylindrical_hub_gets_the_tangent_line():
             assert np.allclose(shift, r[:, j, k_edge] * dt**2 / 2, rtol=0.05)
 
 
-def test_pair_not_one_pitch_apart_is_refused():
-    b = passage("j", Nb=NB)
-    b.set_Nb(NB + 3)
-    with pytest.raises(ValueError, match="not one pitch"):
-        periodic_pair(b, 0)
+def test_moments_agree_on_a_stepped_boundary_over_several_blocks(four_block):
+    zone = _zone(four_block)
+    m0, m1 = _moments(zone, zone.xyz)
+    scale = np.abs(m0).max()
+    assert np.abs(m0 - m1).max() > 1e-3 * scale
+    xyz, info = periodic_wall_fix(zone)
+    m0, m1 = _moments(zone, xyz)
+    assert np.abs(m0 - m1).max() < 1e-9 * scale
+    # Of the size of the moves on the same duct with a straight boundary.
+    _, straight = periodic_wall_fix(_zone(duct()))
+    assert info["max_move"] < 1.5 * straight["max_move"]

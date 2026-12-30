@@ -19,7 +19,7 @@ Two kinds of file are read, both written with ``WRT_ZONE_HIST= YES`` and
 Residuals. SU2 computes each zone's rms as ``sqrt(sum r^2 / n_point)`` over
 that zone's nodes and reports no combined value. ember holds one residual per
 conserved variable, so the zones are pooled by the same definition taken over
-every node of the grid, ``sqrt(sum_z n_z rms_z^2 / sum_z n_z)``. The momentum
+every point of the mesh, ``sqrt(sum_z n_z rms_z^2 / sum_z n_z)``. The momentum
 components are SU2's Cartesian ones and are put in ember's axis order first
 (see :func:`ember.plugins.su2._mesh.to_su2`).
 
@@ -35,7 +35,7 @@ from ember.convergence_history import ConvergenceHistory
 from ember.grid import ConvergenceStep
 
 from ember.plugins.su2._config import CFG_NAME, HISTORY_NAME
-from ember.plugins.su2._mesh import zone_blocks
+from ember.plugins.su2._zone import grid_zones
 
 # In ember's axis order: SU2's (U, V, W) are along (X, Y, Z) = (y, -z, x).
 _RESIDUAL_COLUMNS = ("rms[Rho]", "rms[RhoW]", "rms[RhoU]", "rms[RhoV]", "rms[RhoE]")
@@ -106,7 +106,7 @@ def pooled_residuals(zone_cols, n_points):
     return np.sqrt(sq / w.sum())
 
 
-def parse_su2_history(workdir, grid):
+def parse_su2_history(workdir, grid, zones=None):
     """Reconstruct a ConvergenceHistory from the SU2 histories in ``workdir``.
 
     Parameters
@@ -117,14 +117,16 @@ def parse_su2_history(workdir, grid):
         The grid that was solved, supplying the fluid and reference scales and
         the blade counts that convert one passage's mass flow to the whole
         annulus.
+    zones : list of Zone, optional
+        The grid's zones, if already made.
 
     Raises
     ------
     ValueError
         If a file has no iterations, or lacks a column that is needed.
     """
-    blocks = zone_blocks(grid)
-    nz = len(blocks)
+    zones = grid_zones(grid) if zones is None else zones
+    nz = len(zones)
 
     zone_cols = []
     for iz in range(nz):
@@ -137,7 +139,7 @@ def parse_su2_history(workdir, grid):
                 "HISTORY_OUTPUT RMS_RES and WRT_ZONE_HIST."
             )
         zone_cols.append(cols)
-    resid = pooled_residuals(zone_cols, [b.size for b in blocks])
+    resid = pooled_residuals(zone_cols, [z.n_point for z in zones])
 
     turbo = _turbo_columns(turbo_history_path(workdir), nz)
     n_log = min(len(resid), min(len(v) for v in turbo.values()))
@@ -145,7 +147,7 @@ def parse_su2_history(workdir, grid):
     out = ConvergenceHistory.from_grid(n_log, grid)
     fluid = grid.patches.outlet[0].block_view.fluid
     mdot_ref = fluid.rhoV_ref * grid[0].L_ref**2
-    Nb = [float(np.mean(b.Nb)) for b in blocks]
+    Nb = [z.Nb for z in zones]
     n_st = 2 * nz
 
     for i in range(n_log):

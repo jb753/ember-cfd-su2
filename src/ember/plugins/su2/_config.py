@@ -26,7 +26,7 @@ An outlet with ember's radial equilibrium adjustment
 hub; SU2 anchors it at its middle spanwise section, ``nspan // 2``, and
 integrates ``dp/dr = rho Vt^2 / r`` outwards and inwards from there each
 iteration. The hub value is turned into a mid-span one with ember's own
-:func:`~ember.outlet.calc_radial_equilibrium` on the grid's flow as SU2 starts
+:meth:`~ember.patch.OutletPatch.calc_radial_equilibrium` on the grid's flow as SU2 starts
 from it, so the hub pressure holds exactly only while the swirl does not
 change during the run. ember's relaxation factor ``rf`` has no counterpart:
 SU2 applies the profile unrelaxed.
@@ -41,10 +41,9 @@ radians.
 
 import numpy as np
 
-from ember.outlet import calc_radial_equilibrium
 from ember.plugins.su2._inlet import INLET_NAME, inlet_is_profiled
-from ember.plugins.su2._mesh import marker_faces, turbo_markers, zone_blocks
-from ember.plugins.su2._periodic import periodic_pair
+from ember.plugins.su2._mesh import turbo_markers
+from ember.plugins.su2._zone import grid_zones
 
 MESH_NAME = "mesh.su2"
 CFG_NAME = "run.cfg"  # SU2 names the multizone history after it: run.csv
@@ -91,20 +90,19 @@ def _outlet_giles(outlet):
     # level, which set_P had to be given as a scalar.
     P = float(np.mean(outlet.P_throttle))
     # SU2 anchors at section nspan // 2; its sections are ember's span stations.
-    offset = calc_radial_equilibrium(outlet) * outlet.block.fluid.P_ref
+    offset = outlet.calc_radial_equilibrium() * outlet.block.fluid.P_ref
     return _giles("outlet", "RADIAL_EQUILIBRIUM", P + float(offset[len(offset) // 2]))
 
 
-def config_texts(grid, solver, mesh_name=MESH_NAME):
+def config_texts(grid, solver, mesh_name=MESH_NAME, zones=None):
     """Return the text of the master config and of each zone's config."""
-    blocks = zone_blocks(grid)
-    nz = len(blocks)
-    turbo = turbo_markers(grid)
-    markers = [marker_faces(b, iz) for iz, b in enumerate(blocks)]
+    zones = grid_zones(grid) if zones is None else zones
+    nz = len(zones)
+    turbo = turbo_markers(zones)
     inlet = grid.patches.inlet[0]
     outlet = grid.patches.outlet[0]
 
-    b0 = blocks[0]
+    b0 = inlet.block
     gamma = _mean(b0.cp) / _mean(b0.cv)
     Rgas = _mean(b0.Rgas)
 
@@ -115,20 +113,19 @@ def config_texts(grid, solver, mesh_name=MESH_NAME):
     # The initial field, and the non-dimensionalisation reference.
     P0, T0, Ma0 = _mean(b0.P), _mean(b0.T), _mean(b0.Ma)
 
-    walls = [n for m in markers for n in m if n.startswith("wall_")]
+    walls = [n for z in zones for n in z.markers if n.startswith("wall_")]
     viscous = not solver.inviscid
 
     # Pair z of MARKER_PERIODIC must belong to zone z: SU2 finds a zone's
     # spanwise sections from the periodic pair numbered after it.
     periodic = []
-    for iz, b in enumerate(blocks):
+    for zone in zones:
         # The second marker is the first turned about the machine axis, in
         # ember's theta sense; in SU2's frame theta is the angle about +Z, so
         # the turn is about +Z with the same sign, in DEGREES.
-        name0, _, name1, _, angle = periodic_pair(b, iz)
         periodic.append(
-            f"{name0}, {name1}, 0.0, 0.0, 0.0, "
-            f"0.0, 0.0, {float(np.degrees(angle))!r}, 0.0, 0.0, 0.0"
+            f"periodic_lo_{zone.iz}, periodic_hi_{zone.iz}, 0.0, 0.0, 0.0, "
+            f"0.0, 0.0, {float(np.degrees(zone.pitch))!r}, 0.0, 0.0, 0.0"
         )
 
     giles = []
@@ -270,26 +267,26 @@ def config_texts(grid, solver, mesh_name=MESH_NAME):
         "",
     ]
 
-    zones = []
-    for b in blocks:
-        Omega = _mean(b.Omega)
+    texts = []
+    for zone in zones:
+        Omega = zone.Omega
         if Omega == 0.0:
-            zones.append("GRID_MOVEMENT= NONE\n")
+            texts.append("GRID_MOVEMENT= NONE\n")
         else:
             # Rotation about SU2's +Z, ember's +theta direction: ember's Omega
             # passes through with its sign (checked against SU2's grid velocity).
-            zones.append(
+            texts.append(
                 "GRID_MOVEMENT= ROTATING_FRAME\n"
                 "MOTION_ORIGIN= 0.0 0.0 0.0\n"
                 f"ROTATION_RATE= 0.0 0.0 {Omega!r}\n"
             )
-    return "\n".join(lines), zones
+    return "\n".join(lines), texts
 
 
-def write_config(grid, solver, workdir, mesh_name=MESH_NAME):
+def write_config(grid, solver, workdir, mesh_name=MESH_NAME, zones=None):
     """Write the master and zone configs into ``workdir``; return the master's path."""
-    master, zones = config_texts(grid, solver, mesh_name)
-    for iz, text in enumerate(zones):
+    master, texts = config_texts(grid, solver, mesh_name, zones)
+    for iz, text in enumerate(texts):
         (workdir / zone_cfg_name(iz)).write_text(text)
     path = workdir / CFG_NAME
     path.write_text(master)

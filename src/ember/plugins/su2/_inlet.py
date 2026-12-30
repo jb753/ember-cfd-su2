@@ -30,8 +30,8 @@ the coordinates are written at full precision from the same values the mesh has.
 
 import numpy as np
 
-from ember.plugins.su2._mesh import marker_faces, to_su2, zone_blocks
-from ember.plugins.su2._periodic import su2_xyz
+from ember.plugins.su2._mesh import to_su2
+from ember.plugins.su2._zone import grid_zones
 
 INLET_NAME = "inlet.dat"
 
@@ -63,27 +63,24 @@ def inlet_path(workdir, grid):
     return workdir / f"{stem}_{inlet_zone(grid)}.{ext}"
 
 
-def inlet_rows(grid, viscous):
+def inlet_rows(grid, viscous, zones=None):
     """The inlet profile as a ``(n_node, n_col)`` array and its column names."""
-    iz = inlet_zone(grid)
-    block = zone_blocks(grid)[iz]
+    zones = grid_zones(grid) if zones is None else zones
+    zone = zones[inlet_zone(grid)]
     patch = grid.patches.inlet[0]
-    face = marker_faces(block, iz)["inlet"]
-    axis = "ijk".index(face[0])
-    at = 0 if face[1] == "0" else -1
+    block = patch.block
+    ib = next(k for k, b in enumerate(zone.blocks) if b is block)
+    nodes = tuple(slice(lo, hi + 1) for lo, hi in patch.ijk_lim_abs)
 
     def on_face(a):
-        full = np.broadcast_to(np.asarray(a, dtype=float), block.shape)
-        return np.take(full, at, axis=axis).ravel()
+        return np.broadcast_to(np.asarray(a, dtype=float), block.shape)[nodes].ravel()
 
     def on_patch(a):
-        full = np.broadcast_to(np.asarray(a, dtype=float), patch.shape)
-        return np.take(full, 0, axis=axis).ravel()
+        return np.broadcast_to(np.asarray(a, dtype=float), patch.shape).ravel()
 
     # The coordinates SU2 was given: SU2 matches the rows to the boundary's
     # nodes by them.
-    xyz = su2_xyz(block, iz).reshape(*block.shape, 3)
-    x, y, z = (on_face(xyz[..., c]) for c in range(3))
+    x, y, z = zone.su2_xyz[zone.point_of[ib][nodes].ravel()].T
     To, Po = on_patch(patch.To), on_patch(patch.Po)
     alpha = np.radians(on_patch(patch.Alpha))
     beta = np.radians(on_patch(patch.Beta))
@@ -121,9 +118,9 @@ def _polar_to_cart(xyz, Vxrt):
     return np.column_stack([Vx, c * Vr - s * Vt, -s * Vr - c * Vt])
 
 
-def write_inlet_profile(grid, workdir, viscous=False):
+def write_inlet_profile(grid, workdir, viscous=False, zones=None):
     """Write the grid's inlet as SU2's profile file in ``workdir``; return its path."""
-    rows, names = inlet_rows(grid, viscous)
+    rows, names = inlet_rows(grid, viscous, zones)
     header = (
         "NMARK= 1\nMARKER_TAG= inlet\n"
         f"NROW= {len(rows)}\nNCOL= {len(names)}\n"

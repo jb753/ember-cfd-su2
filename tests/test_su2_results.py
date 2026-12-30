@@ -5,20 +5,22 @@ from ember.grid import DivergenceError
 from ember.plugins.su2 import read_solution
 from ember.plugins.su2._mesh import su2_coords, to_su2
 from ember.plugins.su2._results import write_restart
+from ember.plugins.su2._zone import grid_zones
 
 _COLS = ["PointID", "x", "y", "z", "Density", "Momentum_x", "Momentum_y",
          "Momentum_z", "Energy"]  # fmt: skip
 
 
-def _write_zone(path, block, rho, P, V, extra=None, iz=0):
-    """A restart file in SU2's axes for one block, V given in ember's (x, y, z),
+def _write_zone(path, zone, rho, P, V, extra=None):
+    """A restart file in SU2's axes for one zone, V given in ember's (x, y, z),
     at the coordinates SU2 is given."""
+    block = zone.blocks[0]
     gamma = float(np.mean(block.cp) / np.mean(block.cv))
-    n = np.asarray(block.x).size
+    n = zone.n_point
     rho, P = np.broadcast_to(rho, n), np.broadcast_to(P, n)
     V = np.broadcast_to(V, (n, 3))
     E = P / (gamma - 1) + 0.5 * rho * (V**2).sum(axis=1)
-    X, Y, Z = su2_coords(block, iz)
+    X, Y, Z = su2_coords(zone)
     MX, MY, MZ = to_su2(*(rho * V[:, k] for k in range(3)))
     cols, rows = list(_COLS), [np.arange(n), X, Y, Z, rho, MX, MY, MZ, E]
     for name, v in (extra or {}).items():
@@ -29,12 +31,11 @@ def _write_zone(path, block, rho, P, V, extra=None, iz=0):
 
 
 def _uniform(tmp_path, grid, P=94000.0, **kw):
-    for iz, b in enumerate(grid):
-        _write_zone(tmp_path / f"r_{iz}.csv", b, 1.1, P, (100.0, 0.0, 0.0), iz=iz, **kw)
+    for z in grid_zones(grid):
+        _write_zone(tmp_path / f"r_{z.iz}.csv", z, 1.1, P, (100.0, 0.0, 0.0), **kw)
 
 
-def _random(rng, block):
-    n = np.asarray(block.x).size
+def _random(rng, n):
     rho = 1.0 + 0.1 * rng.random(n)
     P = 9e4 + 1e3 * rng.random(n)
     V = np.column_stack(
@@ -62,10 +63,10 @@ def test_non_symmetric_field_lands_on_the_right_nodes(tmp_path, two_row):
     is exactly where matching nodes by coordinates goes wrong."""
     rng = np.random.default_rng(0)
     fields = []
-    for iz, b in enumerate(two_row):
-        f = _random(rng, b)
+    for z in grid_zones(two_row):
+        f = _random(rng, z.n_point)
         fields.append(f)
-        _write_zone(tmp_path / f"r_{iz}.csv", b, *f, iz=iz)
+        _write_zone(tmp_path / f"r_{z.iz}.csv", z, *f)
     read_solution(two_row, tmp_path, "r")
     for b, (rho, P, V) in zip(two_row, fields):
         assert np.allclose(_flat(b.rho), rho, rtol=1e-5)
@@ -95,41 +96,46 @@ def test_bad_state_is_divergence(tmp_path, one_row, P):
 
 
 def test_failure_in_one_zone_leaves_every_block_alone(tmp_path, two_row):
-    _write_zone(tmp_path / "r_0.csv", two_row[0], 1.1, 94000.0, (100.0, 0.0, 0.0))
-    _write_zone(tmp_path / "r_1.csv", two_row[1], 1.1, float("nan"), (100.0, 0.0, 0.0), iz=1)
+    z0, z1 = grid_zones(two_row)
+    _write_zone(tmp_path / "r_0.csv", z0, 1.1, 94000.0, (100.0, 0.0, 0.0))
+    _write_zone(tmp_path / "r_1.csv", z1, 1.1, float("nan"), (100.0, 0.0, 0.0))
     before = np.array(two_row[0].P)
     with pytest.raises(DivergenceError):
         read_solution(two_row, tmp_path, "r")
     assert np.array_equal(two_row[0].P, before)
 
 
-def test_points_not_in_block_order_are_refused(tmp_path, one_row):
+def test_points_not_in_the_zones_order_are_refused(tmp_path, one_row):
     _uniform(tmp_path, one_row)
     d = np.loadtxt(tmp_path / "r_0.csv", delimiter=",", skiprows=1)[::-1]
     np.savetxt(tmp_path / "r_0.csv", d, delimiter=",",
                header=",".join(f'"{c}"' for c in _COLS), comments="")  # fmt: skip
-    with pytest.raises(ValueError, match="not the block's nodes in order"):
+    with pytest.raises(ValueError, match="not the zone's points in order"):
         read_solution(one_row, tmp_path, "r")
 
 
 def _set_random(tmp_path, grid, seed=0):
     rng = np.random.default_rng(seed)
-    for iz, b in enumerate(grid):
-        _write_zone(tmp_path / f"in_{iz}.csv", b, *_random(rng, b), iz=iz)
+    for z in grid_zones(grid):
+        _write_zone(tmp_path / f"in_{z.iz}.csv", z, *_random(rng, z.n_point))
     read_solution(grid, tmp_path, "in")
 
 
-def test_write_then_read_returns_the_same_state(tmp_path, two_row):
-    _set_random(tmp_path, two_row)
+@pytest.mark.parametrize("name", ["two_row", "stepped"])
+def test_write_then_read_returns_the_same_state(tmp_path, request, name):
+    # With several blocks this also needs every copy of a shared node to have
+    # been given the same value.
+    grid = request.getfixturevalue(name)
+    _set_random(tmp_path, grid)
     keys = ("rho", "P", "Vx", "Vy", "Vz")
-    before = [{k: np.array(getattr(b, k), dtype=float) for k in keys} for b in two_row]
+    before = [{k: np.array(getattr(b, k), dtype=float) for k in keys} for b in grid]
 
-    write_restart(two_row, tmp_path, "start")
-    for b in two_row:
+    write_restart(grid, tmp_path, "start")
+    for b in grid:
         b.set_P_rho(np.full(b.shape, 1e5, np.float32), np.full(b.shape, 1.2, np.float32))
-    read_solution(two_row, tmp_path, "start")
+    read_solution(grid, tmp_path, "start")
 
-    for b, ref in zip(two_row, before):
+    for b, ref in zip(grid, before):
         for k, v in ref.items():
             got = np.asarray(getattr(b, k), dtype=float)
             assert np.allclose(got, v, rtol=1e-4, atol=1e-2), k
@@ -137,8 +143,8 @@ def test_write_then_read_returns_the_same_state(tmp_path, two_row):
 
 def test_restart_has_su2_columns_axes_and_block_order(tmp_path, two_row):
     write_restart(two_row, tmp_path, "start")
-    for iz, b in enumerate(two_row):
-        path = tmp_path / f"start_{iz}.csv"
+    for z, b in zip(grid_zones(two_row), two_row):
+        path = tmp_path / f"start_{z.iz}.csv"
         with open(path) as f:
             names = [n.strip('"') for n in f.readline().strip().split(",")]
         assert names == _COLS
@@ -146,7 +152,7 @@ def test_restart_has_su2_columns_axes_and_block_order(tmp_path, two_row):
         assert (d[:, 0] == np.arange(len(d))).all()
         # SU2's Z is ember's x, the machine axis, and the points are the ones
         # in the mesh.
-        assert np.allclose(d[:, 1:4], np.column_stack(su2_coords(b, iz)), rtol=0, atol=1e-12)
+        assert np.allclose(d[:, 1:4], np.column_stack(su2_coords(z)), rtol=0, atol=1e-12)
         assert np.allclose(d[:, 3], _flat(b.x))
         assert np.allclose(d[:, 7] / d[:, 4], _flat(b.Vx))
 

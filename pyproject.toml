@@ -11,7 +11,7 @@ dependencies = [
     # release may break the public API, but patch releases do not. A range,
     # not a pin, so an exact pin downstream picks the version; uv.lock
     # records the one tested against.
-    "ember-cfd~=0.4.8",
+    "ember-cfd~=0.10.1",
     "numpy~=2.5.0",
 ]
 

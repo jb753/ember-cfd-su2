@@ -9,12 +9,16 @@ between rows. Rows may rotate (`block.Omega`, a rotating frame about the axis).
 
 Status: spike. Limits, each refused with an error:
 
-* one block per row;
-* every row periodic on one pair of opposite faces, along any index direction
-  (SU2 finds the spanwise sections from the periodic markers);
+* only inlet, outlet, mixing and periodic patches; so no tip gap under a
+  stationary casing yet, which needs a rotating patch;
+* one inlet and one outlet patch, and every row periodic in the pitch;
 * outlet static pressure uniform along the span, unless set by ember's radial
-  equilibrium adjustment (below);
-* only inlet, outlet, mixing and periodic patches, each covering a whole face.
+  equilibrium adjustment (below).
+
+Blocks: a row may have any number of blocks. Those joined by ember's periodic
+patches with no angle between them are merged into one unstructured zone, so
+O-H meshes work; patches one pitch apart become SU2's periodic pair, which may
+cover parts of faces and be stepped. See `_zone.py`.
 
 Inlet: a uniform inlet is a Giles boundary. An inlet whose stagnation state or
 flow angles vary along the span is an ordinary SU2 `MARKER_INLET` reading a

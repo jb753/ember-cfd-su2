@@ -24,8 +24,9 @@ from ember.plugins.su2._convergence import (
 )
 from ember.plugins.su2._log import archive_log
 from ember.plugins.su2._inlet import inlet_is_profiled, inlet_path, write_inlet_profile
-from ember.plugins.su2._mesh import write_su2_mesh, zone_blocks
+from ember.plugins.su2._mesh import write_su2_mesh
 from ember.plugins.su2._results import read_solution, write_restart, zone_path
+from ember.plugins.su2._zone import grid_zones
 
 logger = logging.getLogger("ember")
 
@@ -112,20 +113,20 @@ class SU2Solver(BaseSolver):
         # Keep the previous run's log, and clear its results so a failed run
         # cannot be mistaken for them.
         archive_log(workdir, LOG_NAME)
-        nz = len(zone_blocks(grid))
+        zones = grid_zones(grid)
         stale = [turbo_history_path(workdir)]
-        for iz in range(nz):
+        for iz in range(len(zones)):
             stale += [zone_path(workdir, RESTART_NAME, iz), zone_history_path(workdir, iz)]
         stale.append(inlet_path(workdir, grid))
         for path in stale:
             path.unlink(missing_ok=True)
         log_path = workdir / LOG_NAME
 
-        write_su2_mesh(grid, workdir / MESH_NAME)
-        write_restart(grid, workdir, START_NAME, viscous=not self.inviscid)
+        write_su2_mesh(grid, workdir / MESH_NAME, zones)
+        write_restart(grid, workdir, START_NAME, viscous=not self.inviscid, zones=zones)
         if inlet_is_profiled(grid):
-            write_inlet_profile(grid, workdir, viscous=not self.inviscid)
-        cfg = write_config(grid, self, workdir)
+            write_inlet_profile(grid, workdir, viscous=not self.inviscid, zones=zones)
+        cfg = write_config(grid, self, workdir, zones=zones)
 
         env = dict(os.environ, OMP_NUM_THREADS=str(self.n_threads))
         with open(log_path, "w") as log:
@@ -146,7 +147,7 @@ class SU2Solver(BaseSolver):
             far = f"; the worst node is {max(dist):.3g} from its partner" if dist else ""
             raise RuntimeError(
                 "SU2 could not match the nodes of a pair of periodic markers "
-                f"periodic_<face>_<z> (see {log_path}){far}. Its "
+                f"periodic_lo_<z>, periodic_hi_<z> (see {log_path}){far}. Its "
                 "tolerance is an absolute 1e-6 in mesh units, so a periodic "
                 "grid can fail it by float32 rounding at large radius, or "
                 "because the rotation angle is wrong."
@@ -155,33 +156,33 @@ class SU2Solver(BaseSolver):
         if proc.returncode != 0:
             if _DIVERGED_TEXT in text:
                 logger.error("Solver diverged: see %s", log_path)
-                return _diverged_history(workdir, grid)
+                return _diverged_history(workdir, grid, zones)
             tail = "\n".join(text.splitlines()[-15:])
             raise RuntimeError(
                 f"SU2 exited with code {proc.returncode}; end of {log_path}:\n{tail}"
             )
 
         try:
-            read_solution(grid, workdir, RESTART_NAME)
+            read_solution(grid, workdir, RESTART_NAME, zones)
         except DivergenceError as err:
             logger.error("Solver diverged: %s", err)
-            return _diverged_history(workdir, grid)
+            return _diverged_history(workdir, grid, zones)
 
         try:
-            return parse_su2_history(workdir, grid)
+            return parse_su2_history(workdir, grid, zones)
         except Exception as e:
             raise RuntimeError(
                 f"SU2 left no readable convergence history in {workdir}: {e}"
             ) from e
 
 
-def _diverged_history(workdir, grid):
+def _diverged_history(workdir, grid, zones):
     """The history of a run that diverged, marked as such.
 
     The history up to the blow-up where it parses, otherwise an empty one.
     """
     try:
-        history = parse_su2_history(workdir, grid)
+        history = parse_su2_history(workdir, grid, zones)
     except Exception as e:
         logger.warning("No readable history from the diverged run: %s", e)
         history = ConvergenceHistory.from_grid(1, grid)
