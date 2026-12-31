@@ -106,9 +106,10 @@ def test_viscous_and_inviscid_walls(two_row):
     assert "MARKER_EULER= (wall_0, wall_1)" in inv
     visc = config_texts(two_row, SU2Solver())[0]
     assert "SOLVER= RANS" in visc and "MARKER_HEATFLUX= (wall_0, 0.0, wall_1, 0.0)" in visc
+    assert "WALLMODEL_MAXITER= 1000" in visc
     assert "MARKER_WALL_FUNCTIONS" in visc and "TURBULENT_MIXINGPLANE= YES" in visc
     nowf = config_texts(two_row, SU2Solver(wall_function=False))[0]
-    assert "MARKER_WALL_FUNCTIONS" not in nowf
+    assert "MARKER_WALL_FUNCTIONS" not in nowf and "WALLMODEL" not in nowf
 
 
 def test_settings_reach_the_config(one_row):

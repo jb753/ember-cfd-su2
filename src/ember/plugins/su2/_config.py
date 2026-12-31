@@ -106,7 +106,8 @@ def config_texts(grid, solver, mesh_name=MESH_NAME, zones=None):
     # The initial field, and the non-dimensionalisation reference.
     P0, T0, Ma0 = _mean(b0.P), _mean(b0.T), _mean(b0.Ma)
 
-    walls = [n for z in zones for n in z.markers if n.startswith("wall_")]
+    walls = [n for z in zones for n in z.wall_markers]
+    shrouds = [n for n in walls if n.startswith("shroud_")]
     viscous = not solver.inviscid
 
     # Pair z of MARKER_PERIODIC must belong to zone z: SU2 finds a zone's
@@ -187,8 +188,15 @@ def config_texts(grid, solver, mesh_name=MESH_NAME, zones=None):
                     + ", ".join(f"{w}, STANDARD_WALL_FUNCTION" for w in walls)
                     + ")"
                 )
+                # Under a passing blade tip SU2's first guess of the friction
+                # velocity is far too low, and its solve needs more than the
+                # default of 200 iterations to get there.
+                lines.append("WALLMODEL_MAXITER= 1000")
         else:
             lines.append(f"MARKER_EULER= ({', '.join(walls)})")
+    if shrouds:
+        # Stationary walls of the rotating zones: no grid velocity on them.
+        lines.append(f"MARKER_SHROUD= ({', '.join(shrouds)})")
     if profiled:
         # The values here are SU2's defaults for nodes the file does not
         # cover; it covers all of them.

@@ -9,8 +9,8 @@ between rows. Rows may rotate (`block.Omega`, a rotating frame about the axis).
 
 Status: spike. Limits, each refused with an error:
 
-* only inlet, outlet, mixing and periodic patches; so no tip gap under a
-  stationary casing yet, which needs a rotating patch;
+* only inlet, outlet, mixing, periodic and rotating patches, and a wall must
+  either turn with its row or stand still (a casing over rotor tips);
 * one inlet and one outlet patch, and every row periodic in the pitch;
 * outlet static pressure uniform along the span. ember's radial equilibrium
   adjustment is refused: ember fixes the pressure at the hub and SU2 at

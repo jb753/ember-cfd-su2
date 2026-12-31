@@ -107,9 +107,9 @@ def periodic_wall_fix(zone, rtol=1e-12, max_iter=50):
     on0, on1 = np.zeros(n, bool), np.zeros(n, bool)
     on0[P0], on1[P1] = True, True
 
-    quads = zone.markers.get(f"wall_{iz}")
-    if quads is None:
+    if not zone.wall_markers:
         return xyz, info
+    quads = np.concatenate([zone.markers[m] for m in zone.wall_markers])
     on_wall = np.zeros(n, bool)
     on_wall[quads.ravel()] = True
     edge = on_wall[P0] & on_wall[P1]

@@ -1,7 +1,10 @@
 import numpy as np
 import pytest
 
+import ember.patch
 from conftest import duct, four_block_duct
+from ember.plugins.su2 import SU2Solver
+from ember.plugins.su2._config import config_texts
 from ember.plugins.su2._zone import _merge, grid_zones
 from test_su2_periodic import passage
 
@@ -85,3 +88,38 @@ def test_pair_not_one_pitch_apart_is_refused():
     grid[0].set_Nb(43)
     with pytest.raises(ValueError):
         grid_zones(grid)
+
+
+def _turning_wall(grid, Omega, Omega_wall):
+    """Turn the last row at ``Omega`` with its j1 wall at ``Omega_wall``."""
+    b = grid[-1]
+    b.set_Omega(Omega)
+    b.patches.append(ember.patch.RotatingPatch(j=-1))
+    b.patches[-1].set_Omega(Omega_wall)
+    return grid_zones(grid)
+
+
+def test_stationary_wall_of_a_turning_row_is_its_own_marker(two_row):
+    still, turning = _turning_wall(two_row, 100.0, 0.0)
+    ni, _, nk = two_row[1].shape
+    n = (ni - 1) * (nk - 1)
+    assert len(turning.markers["shroud_1"]) == len(turning.markers["wall_1"]) == n
+    # The outer radius: j runs outwards.
+    r = np.hypot(turning.xyz[:, 1], turning.xyz[:, 2])
+    assert r[turning.markers["shroud_1"]].min() > r[turning.markers["wall_1"]].max()
+    assert "shroud_0" not in still.markers
+    assert _markers_are_the_boundary(turning)
+    master = config_texts(two_row, SU2Solver())[0]
+    assert "MARKER_SHROUD= (shroud_1)" in master
+    assert "MARKER_HEATFLUX= (wall_0, 0.0, shroud_1, 0.0, wall_1, 0.0)" in master
+
+
+def test_wall_turning_with_its_row_is_an_ordinary_wall(two_row):
+    _, turning = _turning_wall(two_row, 100.0, 100.0)
+    assert turning.wall_markers == ["wall_1"]
+    assert "MARKER_SHROUD" not in config_texts(two_row, SU2Solver())[0]
+
+
+def test_wall_turning_at_another_speed_is_refused(two_row):
+    with pytest.raises(ValueError, match="stand still"):
+        _turning_wall(two_row, 100.0, 50.0)

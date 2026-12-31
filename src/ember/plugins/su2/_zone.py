@@ -17,8 +17,11 @@ marker, ``periodic_lo_<z>``, and the other, ``periodic_hi_<z>``, is it turned
 by plus one pitch.
 
 The boundary markers of zone ``z`` are ``inlet``, ``outlet``, ``mix_in_<z>``
-and ``mix_out_<z>`` from the patches of those types, the periodic pair, and
-``wall_<z>``: every part of a block face with no patch on it.
+and ``mix_out_<z>`` from the patches of those types, the periodic pair, and the
+walls, every part of a block face with no other patch on it. ``wall_<z>`` turns
+with the zone. ``shroud_<z>`` is the part of a turning zone's walls that stands
+still, such as the casing over a rotor's tips, marked in ember by a
+:class:`~ember.patch.RotatingPatch` of zero angular velocity.
 
 Points are numbered in order of first appearance, running over the blocks of
 the row and each block's ``(i, j, k)`` in C order. A row of one block with no
@@ -30,6 +33,7 @@ from functools import cached_property
 import numpy as np
 
 from ember.grid import InletPatch, MixingPatch, OutletPatch, PeriodicPatch
+from ember.patch import RotatingPatch
 
 # Two patches are one pitch apart, or touch, to this fraction of a pitch.
 _RTOL_PITCH = 1e-3
@@ -208,14 +212,19 @@ class Zone:
         return (np.concatenate(a or empty), np.concatenate(b or empty)), np.concatenate(turns)
 
     def _find_markers(self, grid, rows, bids, shapes):
-        iz, found, walls = self.iz, {}, []
+        iz, found, walls, shroud = self.iz, {}, [], []
         row_of = {bid: r for r, row in enumerate(rows) for bid in row}
         mixing = grid.connectivity.mixing.pair()
         for bid, points, shape, block in zip(bids, self.point_of, shapes, self.blocks):
             quads = {f + s: _quads(points, f + s) for f in "ijk" for s in "01"}
             free = {f: np.ones(q.shape[:2], bool) for f, q in quads.items()}
+            still = {f: np.zeros(q.shape[:2], bool) for f, q in quads.items()}
             for pid, patch in enumerate(block.patches):
                 face, cells = _face_of(patch, shape)
+                if isinstance(patch, RotatingPatch):
+                    # Says how fast a wall turns, not that there is one.
+                    still[face][cells] = self._stands_still(patch)
+                    continue
                 # Mixing is tested first: it subclasses the inflow and outflow types.
                 if isinstance(patch, MixingPatch):
                     facing = row_of[mixing[bid, pid][0][0]]
@@ -230,18 +239,38 @@ class Zone:
                 else:
                     raise ValueError(
                         f"{type(patch).__name__} cannot be written to SU2; only inlet, "
-                        "outlet, mixing and periodic patches are supported"
+                        "outlet, mixing, periodic and rotating patches are supported"
                     )
                 if not free[face][cells].all():
                     raise ValueError(f"Two patches cover part of face {face} of block {bid}")
                 free[face][cells] = False
                 if name is not None:
                     found.setdefault(name, []).append(quads[face][cells].reshape(-1, 4))
-            walls += [quads[f][free[f]] for f in quads if free[f].any()]
+            walls += [quads[f][free[f] & ~still[f]] for f in quads]
+            shroud += [quads[f][free[f] & still[f]] for f in quads]
         out = {name: np.concatenate(found[name]) for name in sorted(found)}
-        if walls:
-            out[f"wall_{iz}"] = np.concatenate(walls)
+        for name, parts in ((f"shroud_{iz}", shroud), (f"wall_{iz}", walls)):
+            quads = np.concatenate(parts)
+            if len(quads):
+                out[name] = quads
         return out
+
+    def _stands_still(self, patch):
+        """True for a stationary wall of a turning zone, False if it turns with it."""
+        Omega = float(patch.Omega)
+        if abs(Omega - self.Omega) <= 1e-6 * abs(self.Omega):
+            return False
+        if Omega == 0.0:
+            return True
+        raise ValueError(
+            f"A wall of zone {self.iz} turns at {Omega:.6g} rad/s and the zone at "
+            f"{self.Omega:.6g}; SU2 takes walls that turn with their zone or stand still"
+        )
+
+    @property
+    def wall_markers(self):
+        """Names of the zone's wall markers."""
+        return [m for m in self.markers if m.startswith(("wall_", "shroud_"))]
 
     def gather(self, values):
         """One field over the zone's points from its values on each block.
