@@ -1,6 +1,6 @@
 [project]
 name = "ember-cfd-su2"
-version = "0.0.1"
+version = "0.1.0"
 description = "SU2 plugin for EMBER CFD"
 readme = "README.md"
 license = "GPL-3.0-or-later"
