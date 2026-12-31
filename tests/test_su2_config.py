@@ -30,7 +30,7 @@ def test_one_row_is_one_zone_with_giles_inlet_and_outlet(one_row):
     assert Po == pytest.approx(1e5, rel=1e-6) and To == pytest.approx(300.0, rel=1e-6)
     assert g["outlet"][0] == "STATIC_PRESSURE"
     # SU2 needs the last zone's turbo group named for a single zone too.
-    assert "HISTORY_OUTPUT= (ITER, RMS_RES, TURBO_PERF[0])" in master
+    assert "HISTORY_OUTPUT= (ITER, WALL_TIME, RMS_RES, TURBO_PERF[0])" in master
 
 
 def test_two_rows_are_joined_by_a_mixing_plane(two_row):

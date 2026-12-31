@@ -30,6 +30,9 @@ SU2 itself: cases with wall functions need the fixes in
 `patches/su2-v8.5.0.patch`, applied to SU2 v8.5.0 with `git apply`. Without
 them a multi-row turbine can diverge in its first few steps.
 
+Wall time: the history's `time` counts from the start of SU2's march, so it
+leaves out reading the mesh and setting up.
+
 SU2's turbomachinery code takes the machine axis as z, so the mesh is written
 in SU2 axes (X, Y, Z) = (y, -z, x); see `_mesh.py`.
 

@@ -6,7 +6,7 @@ step at a time through ``record_convergence``, the grid supplying the fluid and
 reference scales that the dimensional history never records.
 
 Two kinds of file are read, both written with ``WRT_ZONE_HIST= YES`` and
-``HISTORY_OUTPUT= (ITER, RMS_RES, TURBO_PERF)``:
+``HISTORY_OUTPUT= (ITER, WALL_TIME, RMS_RES, TURBO_PERF)``:
 
 * each zone's ``history_<z>.csv`` carries that zone's rms residuals
   ``rms[Rho]`` ... ``rms[RhoE]``, as log10;
@@ -14,7 +14,9 @@ Two kinds of file are read, both written with ``WRT_ZONE_HIST= YES`` and
   state at each zone's inflow and outflow, ``MassFlowIn_<z+1>[..]``,
   ``TotPressureOut_<z+1>[..]`` and so on, zones numbered from one. The
   bracketed suffix is the zone SU2 files the turbo output under; it is
-  ignored.
+  ignored. ``Time(sec)`` is the wall time since SU2 began to march, which
+  leaves out reading the mesh and setting up. The column of that name in a
+  zone's own history is not used: its clock starts again every iteration.
 
 Residuals. SU2 computes each zone's rms as ``sqrt(sum r^2 / n_point)`` over
 that zone's nodes and reports no combined value. ember holds one residual per
@@ -41,6 +43,7 @@ from ember.plugins.su2._zone import grid_zones
 _RESIDUAL_COLUMNS = ("rms[Rho]", "rms[RhoW]", "rms[RhoU]", "rms[RhoV]", "rms[RhoE]")
 
 _TURBO_QUANTITIES = ("MassFlow", "TotPressure", "TotTemperature")
+_TIME_COLUMN = "Time(sec)"
 _re_turbo = re.compile(r"^(MassFlow|TotPressure|TotTemperature)(In|Out)_(\d+)\[\d+\]$")
 
 
@@ -68,9 +71,8 @@ def turbo_history_path(workdir):
     return workdir / f"{CFG_NAME.rsplit('.', 1)[0]}.csv"
 
 
-def _turbo_columns(filename, nz):
-    """``{(quantity, 'In'|'Out', zone): values}`` from the multizone history."""
-    cols = _read_columns(filename)
+def _turbo_columns(cols, filename, nz):
+    """``{(quantity, 'In'|'Out', zone): values}`` from the multizone history's columns."""
     out = {}
     for name, values in cols.items():
         m = _re_turbo.match(name)
@@ -109,6 +111,8 @@ def pooled_residuals(zone_cols, n_points):
 def parse_su2_history(workdir, grid, zones=None):
     """Reconstruct a ConvergenceHistory from the SU2 histories in ``workdir``.
 
+    The history's time is NaN if ``run.csv`` has no wall times.
+
     Parameters
     ----------
     workdir : Path
@@ -141,8 +145,13 @@ def parse_su2_history(workdir, grid, zones=None):
         zone_cols.append(cols)
     resid = pooled_residuals(zone_cols, [z.n_point for z in zones])
 
-    turbo = _turbo_columns(turbo_history_path(workdir), nz)
+    path = turbo_history_path(workdir)
+    cols = _read_columns(path)
+    turbo = _turbo_columns(cols, path, nz)
     n_log = min(len(resid), min(len(v) for v in turbo.values()))
+
+    # Histories written before the plugin asked for wall times have none
+    time = cols.get(_TIME_COLUMN, np.full(n_log, np.nan))
 
     out = ConvergenceHistory.from_grid(n_log, grid)
     fluid = grid.patches.outlet[0].block_view.fluid
@@ -177,7 +186,6 @@ def parse_su2_history(workdir, grid, zones=None):
             dP_I=np.nan,
             dP_D=np.nan,
         )
-        # The histories carry no wall time, so none is recorded.
-        out.record_convergence(i, conv, time=np.nan)
+        out.record_convergence(i, conv, time=time[i])
 
     return out

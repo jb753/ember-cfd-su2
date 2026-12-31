@@ -258,7 +258,8 @@ def config_texts(grid, solver, mesh_name=MESH_NAME, zones=None):
         # at every zone's inflow and outflow goes to run.csv, as the group
         # TURBO_PERF[<last zone>]. SU2 renames a bare TURBO_PERF to that for
         # more than one zone but not for one, where it then matches nothing.
-        f"HISTORY_OUTPUT= (ITER, RMS_RES, TURBO_PERF[{nz - 1}])",
+        # WALL_TIME in run.csv is the time since the march began.
+        f"HISTORY_OUTPUT= (ITER, WALL_TIME, RMS_RES, TURBO_PERF[{nz - 1}])",
         "WRT_ZONE_HIST= YES",
         "OUTPUT_FILES= RESTART_ASCII",
         f"OUTPUT_WRT_FREQ= {max(solver.n_step, 1)}",
