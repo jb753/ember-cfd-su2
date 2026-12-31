@@ -12,9 +12,8 @@ Status: spike. Limits, each refused with an error:
 * only inlet, outlet, mixing, periodic and rotating patches, and a wall must
   either turn with its row or stand still (a casing over rotor tips);
 * one inlet and one outlet patch, and every row periodic in the pitch;
-* outlet static pressure uniform along the span. ember's radial equilibrium
-  adjustment is refused: ember fixes the pressure at the hub and SU2 at
-  mid-span, and the difference depends on the swirl in the solution.
+* outlet static pressure uniform along the span, unless set by ember's radial
+  equilibrium adjustment (below).
 
 Blocks: a row may have any number of blocks. Those joined by ember's periodic
 patches with no angle between them are merged into one unstructured zone, so
@@ -25,6 +24,21 @@ Inlet: a uniform inlet is a Giles boundary. An inlet whose stagnation state or
 flow angles vary along the span is an ordinary SU2 `MARKER_INLET` reading a
 per-node profile file (`inlet_0.dat`), which still serves as the turbo inflow
 but is not non-reflecting.
+
+Outlet: with `outlet.set_adjustment()` the outlet is SU2's Giles
+`RADIAL_EQUILIBRIUM` boundary. **The pressure given to `outlet.set_P` is held
+at mid-span in SU2, but at the hub in ember.** With swirl at the exit the same
+value therefore gives a lower back pressure in SU2, and more flow or a higher
+pressure ratio. The plugin does not convert it, as the difference depends on
+the swirl in the solution. To match an ember solution, give SU2 the mid-span
+pressure from it:
+
+```python
+P = outlet.P[0]                    # after ember's run, hub to casing
+outlet.set_P(P[P.shape[0] // 2, 0])
+```
+
+ember's relaxation factor `rf` is not used.
 
 SU2 itself: cases with wall functions need the fixes in
 `patches/su2-v8.5.0.patch`, applied to SU2 v8.5.0 with `git apply`. Without

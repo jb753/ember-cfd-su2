@@ -78,10 +78,20 @@ def test_uniform_inlet_has_no_profile(one_row):
     assert "MARKER_INLET" not in master and "SPECIFIED_INLET_PROFILE" not in master
 
 
-def test_radial_equilibrium_outlet_is_refused(one_row):
-    one_row.patches.outlet[0].set_adjustment()
-    with pytest.raises(NotImplementedError, match="radial equilibrium"):
-        config_texts(one_row, SU2Solver())
+def test_radial_equilibrium_outlet_passes_the_set_pressure():
+    """SU2 holds it at mid-span and ember at the hub, so it is not converted."""
+    grid = two_row_duct()
+    outlet = grid.patches.outlet[0]
+    P_set = float(np.mean(outlet.P))
+    outlet.set_adjustment()
+    # Swirl in the outlet block's flow, so that ember's own profile is not flat.
+    b = grid[-1]
+    b.set_Vt(np.asarray(b.Vx) * np.tan(np.radians(20.0)))
+    grid.update_bconds()
+    assert np.ptp(outlet.P) > 1e-3 * P_set
+    kind, P = _giles(config_texts(grid, SU2Solver())[0])["outlet"][:2]
+    assert kind == "RADIAL_EQUILIBRIUM"
+    assert P == pytest.approx(P_set, rel=1e-6)
 
 
 def test_outlet_without_adjustment_is_static_pressure(one_row):
